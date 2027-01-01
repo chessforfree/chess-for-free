@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpRight,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
+  ListTree,
   Loader2,
   Pause,
   Play,
@@ -13,9 +15,17 @@ import {
   VolumeX,
 } from 'lucide-react';
 import type { ChessGameSummary } from '../chess/games';
-import { clampPly, parseGameReplay } from '../chess/replay';
+import {
+  buildUciPositionCommand,
+  clampPly,
+  parseGameReplay,
+} from '../chess/replay';
+import { formatWhiteEvalLabel, type EngineAnalysis } from '../chess/uci';
+import { AdvantageBar } from '../components/AdvantageBar';
 import { ChessBoard } from '../components/ChessBoard';
 import { playChessSound, unlockAudioOnUserTap } from '../services/sound';
+import { StockfishEngineController, type WorkerLike } from '../services/stockfishEngine';
+import { publicAssetUrl } from '../utils/assets';
 
 interface AnalyseScreenProps {
   readonly game: ChessGameSummary | null;
@@ -23,10 +33,16 @@ interface AnalyseScreenProps {
   readonly isLoadingPgn: boolean;
   readonly pgnError: string | null;
   readonly soundEnabled: boolean;
+  readonly isActiveScreen: boolean;
   readonly onToggleSound: () => void;
   readonly onRetryLoadPgn: () => void;
   readonly onGoToGames: () => void;
 }
+
+const DEPTH_OPTIONS = [12, 15, 18, 20] as const;
+const DEFAULT_DEPTH = 18;
+const MAX_MOVETIME_MS = 5000;
+const STEP_DEBOUNCE_MS = 220;
 
 export function AnalyseScreen({
   game,
@@ -34,6 +50,7 @@ export function AnalyseScreen({
   isLoadingPgn,
   pgnError,
   soundEnabled,
+  isActiveScreen,
   onToggleSound,
   onRetryLoadPgn,
   onGoToGames,
@@ -43,9 +60,65 @@ export function AnalyseScreen({
   const [flipped, setFlipped] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [animatePieces, setAnimatePieces] = useState(false);
+
+  // Phase 3 controls: hidden until requested
+  const [showBestMoveArrow, setShowBestMoveArrow] = useState(false);
+  const [showTopLines, setShowTopLines] = useState(false);
+  const [targetDepth, setTargetDepth] = useState<number>(DEFAULT_DEPTH);
+
+  const [analysis, setAnalysis] = useState<EngineAnalysis | null>(null);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [engineError, setEngineError] = useState<string | null>(null);
+  const [isTabHidden, setIsTabHidden] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? document.hidden : false,
+  );
+
+  const engineRef = useRef<StockfishEngineController | null>(null);
+  const analysisCacheRef = useRef<Map<string, EngineAnalysis>>(new Map());
   const moveListRef = useRef<HTMLDivElement | null>(null);
 
   const replay = useMemo(() => parseGameReplay(pgn ?? ''), [pgn]);
+
+  // Lazily manage Stockfish Web Worker lifecycle
+  const getOrCreateEngine = useCallback(() => {
+    if (!engineRef.current) {
+      engineRef.current = new StockfishEngineController({
+        createWorker: () =>
+          new Worker(publicAssetUrl('stockfish/stockfish-19-lite-single.js')) as unknown as WorkerLike,
+      });
+    }
+    return engineRef.current;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      engineRef.current?.dispose();
+      engineRef.current = null;
+    };
+  }, []);
+
+  // Track tab visibility and stop engine immediately when tab is hidden
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      const hidden = document.hidden;
+      setIsTabHidden(hidden);
+      if (hidden) {
+        engineRef.current?.stop();
+        setIsAnalyzing(false);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, []);
+
+  // Stop engine immediately when leaving Analyse screen
+  useEffect(() => {
+    if (!isActiveScreen) {
+      setIsPlaying(false);
+      engineRef.current?.stop();
+      setIsAnalyzing(false);
+    }
+  }, [isActiveScreen]);
 
   // Reset ply and orient board from player's side when game changes
   useEffect(() => {
@@ -54,7 +127,103 @@ export function AnalyseScreen({
     setIsPlaying(false);
     setAnimatePieces(false);
     setFlipped(game?.playerColor === 'black');
+    setAnalysis(null);
+    setEngineError(null);
+    setIsAnalyzing(false);
+    analysisCacheRef.current.clear();
+    engineRef.current?.stop();
   }, [game?.id, game?.playerColor]);
+
+  // Trigger Stockfish analysis for the active position
+  useEffect(() => {
+    if (!game || !pgn || isLoadingPgn || pgnError || !isActiveScreen || isTabHidden) {
+      return;
+    }
+
+    const activePlyObj = replay.plies[clampPly(currentPly, replay.totalPlies)];
+    if (!activePlyObj) {
+      return;
+    }
+
+    // Do not call engine on checkmate, stalemate, or other terminal positions
+    if (activePlyObj.isGameOver) {
+      engineRef.current?.stop();
+      setIsAnalyzing(false);
+      setAnalysis(null);
+      setEngineError(null);
+      return;
+    }
+
+    // Don't start a search on every autoplay step while moving quickly
+    if (isPlaying) {
+      engineRef.current?.stop();
+      setIsAnalyzing(false);
+      return;
+    }
+
+    const cacheKey = `${game.id}:${activePlyObj.ply}:${targetDepth}`;
+    const cached = analysisCacheRef.current.get(cacheKey);
+    if (cached) {
+      setAnalysis(cached);
+      setIsAnalyzing(false);
+      setEngineError(null);
+      return;
+    }
+
+    // Stop superseded search immediately and debounce starting the next one
+    engineRef.current?.stop();
+    setAnalysis(null);
+    setEngineError(null);
+    setIsAnalyzing(true);
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      const engine = getOrCreateEngine();
+      const positionCommand = buildUciPositionCommand(replay, activePlyObj.ply);
+
+      engine.analyzePosition({
+        positionCommand,
+        fen: activePlyObj.fen,
+        turn: activePlyObj.turn,
+        depth: targetDepth,
+        movetimeMs: MAX_MOVETIME_MS,
+        multipv: 3,
+        onUpdate: (partial) => {
+          if (cancelled) return;
+          setAnalysis(partial);
+        },
+        onComplete: (finalResult) => {
+          if (cancelled) return;
+          analysisCacheRef.current.set(cacheKey, finalResult);
+          setAnalysis(finalResult);
+          setIsAnalyzing(false);
+        },
+        onError: (msg) => {
+          if (cancelled) return;
+          setEngineError(msg);
+          setIsAnalyzing(false);
+        },
+      });
+    }, STEP_DEBOUNCE_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    game,
+    pgn,
+    isLoadingPgn,
+    pgnError,
+    isActiveScreen,
+    isTabHidden,
+    isPlaying,
+    currentPly,
+    targetDepth,
+    replay,
+    getOrCreateEngine,
+  ]);
 
   const stepToPly = useCallback(
     (targetPly: number, opts: { readonly fromAutoPlay?: boolean } = {}) => {
@@ -99,7 +268,7 @@ export function AnalyseScreen({
 
   // Keyboard navigation
   useEffect(() => {
-    if (!game || isLoadingPgn || replay.totalPlies === 0) {
+    if (!game || isLoadingPgn || replay.totalPlies === 0 || !isActiveScreen) {
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
@@ -132,7 +301,7 @@ export function AnalyseScreen({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [game, isLoadingPgn, replay.totalPlies, stepToPly]);
+  }, [game, isLoadingPgn, replay.totalPlies, isActiveScreen, stepToPly]);
 
   if (!game) {
     return (
@@ -146,7 +315,25 @@ export function AnalyseScreen({
     );
   }
 
-  const activePly = replay.plies[clampPly(currentPly, replay.totalPlies)] ?? replay.plies[0]!;
+  const activePly =
+    replay.plies[clampPly(currentPly, replay.totalPlies)] ?? replay.plies[0]!;
+
+  const topLine = analysis?.lines[0] ?? null;
+  const bestMoveArrow =
+    showBestMoveArrow &&
+    !activePly.isGameOver &&
+    analysis?.bestMoveFrom &&
+    analysis?.bestMoveTo
+      ? { from: analysis.bestMoveFrom, to: analysis.bestMoveTo }
+      : null;
+
+  const cycleDepth = () => {
+    unlockAudioOnUserTap();
+    setTargetDepth((prev) => {
+      const idx = DEPTH_OPTIONS.indexOf(prev as (typeof DEPTH_OPTIONS)[number]);
+      return DEPTH_OPTIONS[(idx + 1) % DEPTH_OPTIONS.length] ?? DEFAULT_DEPTH;
+    });
+  };
 
   // Build move pairs for compact move list
   const movePairs: Array<{
@@ -163,166 +350,299 @@ export function AnalyseScreen({
   }
 
   const topPlayer = flipped
-    ? { name: game.playerColor === 'white' ? game.playerUsername : game.opponentUsername, rating: game.playerColor === 'white' ? game.playerRating : game.opponentRating, color: 'White' }
-    : { name: game.playerColor === 'black' ? game.playerUsername : game.opponentUsername, rating: game.playerColor === 'black' ? game.playerRating : game.opponentRating, color: 'Black' };
+    ? {
+        name:
+          game.playerColor === 'white'
+            ? game.playerUsername
+            : game.opponentUsername,
+        rating:
+          game.playerColor === 'white' ? game.playerRating : game.opponentRating,
+        color: 'White',
+      }
+    : {
+        name:
+          game.playerColor === 'black'
+            ? game.playerUsername
+            : game.opponentUsername,
+        rating:
+          game.playerColor === 'black' ? game.playerRating : game.opponentRating,
+        color: 'Black',
+      };
   const bottomPlayer = flipped
-    ? { name: game.playerColor === 'black' ? game.playerUsername : game.opponentUsername, rating: game.playerColor === 'black' ? game.playerRating : game.opponentRating, color: 'Black' }
-    : { name: game.playerColor === 'white' ? game.playerUsername : game.opponentUsername, rating: game.playerColor === 'white' ? game.playerRating : game.opponentRating, color: 'White' };
+    ? {
+        name:
+          game.playerColor === 'black'
+            ? game.playerUsername
+            : game.opponentUsername,
+        rating:
+          game.playerColor === 'black' ? game.playerRating : game.opponentRating,
+        color: 'Black',
+      }
+    : {
+        name:
+          game.playerColor === 'white'
+            ? game.playerUsername
+            : game.opponentUsername,
+        rating:
+          game.playerColor === 'white' ? game.playerRating : game.opponentRating,
+        color: 'White',
+      };
+
+  const commentaryStatus = activePly.terminalReason
+    ? `${activePly.terminalReason}${activePly.san ? ` · ${activePly.san}` : ''}`
+    : activePly.san
+      ? `Move ${Math.ceil(activePly.ply / 2)}${activePly.ply % 2 === 1 ? '.' : '...'} ${activePly.san}`
+      : 'Start position';
 
   return (
-    <section className="analyse-layout">
-      {/* Toolbar */}
-      <div className="card analyse-toolbar">
-        <div className="analyse-toolbar-left">
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => {
-              unlockAudioOnUserTap();
-              setFlipped((prev) => !prev);
-            }}
-            aria-label="Flip board"
-          >
-            <Repeat size={15} />
-            <span>Flip</span>
-          </button>
+    <section className="analyse-screen">
+      <div className="analyse-primary">
+        {/* 1. Single-row icon toolbar (>= 44px targets) */}
+        <div className="card analyse-toolbar" role="toolbar" aria-label="Board tools">
+          <div className="analyse-toolbar-icons">
+            <button
+              type="button"
+              className="btn btn-secondary icon-btn-44"
+              onClick={() => {
+                unlockAudioOnUserTap();
+                setFlipped((prev) => !prev);
+              }}
+              aria-label="Flip board"
+              title="Flip board"
+            >
+              <Repeat size={18} />
+            </button>
 
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => {
-              unlockAudioOnUserTap();
-              onToggleSound();
-            }}
-            aria-pressed={soundEnabled}
-            aria-label={soundEnabled ? 'Mute sound' : 'Unmute sound'}
-          >
-            {soundEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
-            <span>{soundEnabled ? 'Sound On' : 'Muted'}</span>
-          </button>
-        </div>
+            <button
+              type="button"
+              className={`btn btn-secondary icon-btn-44${soundEnabled ? ' active-toggle' : ''}`}
+              onClick={() => {
+                unlockAudioOnUserTap();
+                onToggleSound();
+              }}
+              aria-pressed={soundEnabled}
+              aria-label={soundEnabled ? 'Mute sound' : 'Unmute sound'}
+              title={soundEnabled ? 'Sound on' : 'Sound muted'}
+            >
+              {soundEnabled ? <Volume2 size={18} /> : <VolumeX size={18} />}
+            </button>
 
-        <span className="analyse-ply-counter">
-          Ply {activePly.ply} / {replay.totalPlies}
-          {activePly.san ? ` · ${activePly.san}` : ''}
-        </span>
-      </div>
+            <button
+              type="button"
+              className={`btn btn-secondary icon-btn-44${showBestMoveArrow ? ' active-toggle' : ''}`}
+              onClick={() => {
+                unlockAudioOnUserTap();
+                setShowBestMoveArrow((prev) => !prev);
+              }}
+              aria-pressed={showBestMoveArrow}
+              aria-label="Toggle best move arrow"
+              title="Show best move arrow"
+            >
+              <ArrowUpRight size={18} />
+            </button>
 
-      {isLoadingPgn && (
-        <div className="banner banner-info" role="status">
-          <div className="banner-content">
-            <Loader2 size={18} className="spin" />
-            <span>Loading game moves...</span>
+            <button
+              type="button"
+              className={`btn btn-secondary icon-btn-44${showTopLines ? ' active-toggle' : ''}`}
+              onClick={() => {
+                unlockAudioOnUserTap();
+                setShowTopLines((prev) => !prev);
+              }}
+              aria-pressed={showTopLines}
+              aria-label="Toggle top 3 lines"
+              title="Show top 3 engine lines"
+            >
+              <ListTree size={18} />
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-secondary icon-btn-44 depth-btn"
+              onClick={cycleDepth}
+              aria-label={`Analysis depth ${targetDepth}, tap to change`}
+              title="Cycle analysis depth"
+            >
+              <span>D{targetDepth}</span>
+            </button>
           </div>
-        </div>
-      )}
 
-      {pgnError && (
-        <div className="banner banner-error" role="alert">
-          <div className="banner-content">
-            <span>{pgnError}</span>
+          <span className="analyse-ply-counter">
+            {activePly.ply}/{replay.totalPlies}
+          </span>
+        </div>
+
+        {/* 2. Reserved Commentary Row (Phase 5 commentary & Explain slot) */}
+        <div className="card commentary-slot" aria-label="Move summary">
+          <span className="commentary-slot-text">{commentaryStatus}</span>
+        </div>
+
+        {isLoadingPgn && (
+          <div className="banner banner-info compact-banner" role="status">
+            <div className="banner-content">
+              <Loader2 size={16} className="spin" />
+              <span>Loading game moves...</span>
+            </div>
           </div>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={onRetryLoadPgn}
-          >
-            <RotateCcw size={14} />
-            <span>Retry</span>
-          </button>
-        </div>
-      )}
+        )}
 
-      {!isLoadingPgn && !pgnError && replay.error && (
-        <div className="banner banner-warn" role="alert">
-          <div className="banner-content">
-            <span>{replay.error}</span>
+        {pgnError && (
+          <div className="banner banner-error compact-banner" role="alert">
+            <div className="banner-content">
+              <span>{pgnError}</span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={onRetryLoadPgn}
+            >
+              <RotateCcw size={14} />
+              <span>Retry</span>
+            </button>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Board & Player Labels */}
-      <div className="board-panel">
-        <div className="board-player-bar">
-          <span className={`color-pip ${topPlayer.color.toLowerCase()}`} />
-          <strong>{topPlayer.name}</strong>
-          <span className="game-rating">({topPlayer.rating})</span>
-        </div>
+        {!isLoadingPgn && !pgnError && replay.error && (
+          <div className="banner banner-warn compact-banner" role="alert">
+            <div className="banner-content">
+              <span>{replay.error}</span>
+            </div>
+          </div>
+        )}
 
-        <ChessBoard
-          ply={activePly}
-          flipped={flipped}
-          animatePieces={animatePieces}
+        {/* 3. Advantage Bar */}
+        <AdvantageBar
+          score={topLine?.score ?? null}
+          terminalOutcome={activePly.terminalOutcome}
+          terminalReason={activePly.terminalReason}
+          depth={analysis?.depth ?? 0}
+          targetDepth={targetDepth}
+          isAnalyzing={isAnalyzing}
+          engineError={engineError}
         />
 
-        <div className="board-player-bar">
-          <span className={`color-pip ${bottomPlayer.color.toLowerCase()}`} />
-          <strong>{bottomPlayer.name}</strong>
-          <span className="game-rating">({bottomPlayer.rating})</span>
-          <span className="board-result-pill">{game.resultDetail}</span>
+        {/* 4. Board Stage (flexes to fill leftover vertical space) */}
+        <div className="board-panel">
+          <div className="board-player-bar">
+            <span className={`color-pip ${topPlayer.color.toLowerCase()}`} />
+            <strong className="board-player-name">{topPlayer.name}</strong>
+            <span className="game-rating">({topPlayer.rating})</span>
+          </div>
+
+          <div className="board-stage">
+            <ChessBoard
+              ply={activePly}
+              flipped={flipped}
+              animatePieces={animatePieces}
+              bestMoveArrow={bestMoveArrow}
+            />
+          </div>
+
+          <div className="board-player-bar">
+            <span className={`color-pip ${bottomPlayer.color.toLowerCase()}`} />
+            <strong className="board-player-name">{bottomPlayer.name}</strong>
+            <span className="game-rating">({bottomPlayer.rating})</span>
+            <span className="board-result-pill">{game.resultDetail}</span>
+          </div>
+        </div>
+
+        {/* 5. Navigation Controls */}
+        <div className="card replay-nav" role="group" aria-label="Move navigation">
+          <button
+            type="button"
+            className="btn btn-secondary replay-btn"
+            aria-label="First move"
+            disabled={currentPly === 0 || isLoadingPgn}
+            onClick={() => stepToPly(0)}
+          >
+            <ChevronsLeft size={20} />
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-secondary replay-btn"
+            aria-label="Previous move"
+            disabled={currentPly === 0 || isLoadingPgn}
+            onClick={() => stepToPly(currentPly - 1)}
+          >
+            <ChevronLeft size={20} />
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-primary replay-btn"
+            aria-label={isPlaying ? 'Pause replay' : 'Play replay'}
+            disabled={replay.totalPlies === 0 || isLoadingPgn}
+            onClick={() => {
+              unlockAudioOnUserTap();
+              if (currentPlyRef.current >= replay.totalPlies) {
+                currentPlyRef.current = 0;
+                setCurrentPly(0);
+                setAnimatePieces(false);
+              }
+              setIsPlaying((prev) => !prev);
+            }}
+          >
+            {isPlaying ? <Pause size={20} /> : <Play size={20} />}
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-secondary replay-btn"
+            aria-label="Next move"
+            disabled={currentPly >= replay.totalPlies || isLoadingPgn}
+            onClick={() => stepToPly(currentPly + 1)}
+          >
+            <ChevronRight size={20} />
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-secondary replay-btn"
+            aria-label="Last move"
+            disabled={currentPly >= replay.totalPlies || isLoadingPgn}
+            onClick={() => stepToPly(replay.totalPlies)}
+          >
+            <ChevronsRight size={20} />
+          </button>
         </div>
       </div>
 
-      {/* Navigation */}
-      <div className="card replay-nav" role="group" aria-label="Move navigation">
-        <button
-          type="button"
-          className="btn btn-secondary replay-btn"
-          aria-label="First move"
-          disabled={currentPly === 0 || isLoadingPgn}
-          onClick={() => stepToPly(0)}
-        >
-          <ChevronsLeft size={20} />
-        </button>
+      {/* Top 3 Engine Lines (hidden until toggled on) */}
+      {showTopLines && (
+        <div className="card top-lines-card" aria-label="Top 3 engine lines">
+          <div className="top-lines-header">
+            <span>Top 3 lines</span>
+            {analysis?.depth ? (
+              <span className="top-lines-depth">Depth {analysis.depth}</span>
+            ) : null}
+          </div>
 
-        <button
-          type="button"
-          className="btn btn-secondary replay-btn"
-          aria-label="Previous move"
-          disabled={currentPly === 0 || isLoadingPgn}
-          onClick={() => stepToPly(currentPly - 1)}
-        >
-          <ChevronLeft size={20} />
-        </button>
-
-        <button
-          type="button"
-          className="btn btn-primary replay-btn"
-          aria-label={isPlaying ? 'Pause replay' : 'Play replay'}
-          disabled={replay.totalPlies === 0 || isLoadingPgn}
-          onClick={() => {
-            unlockAudioOnUserTap();
-            if (currentPlyRef.current >= replay.totalPlies) {
-              currentPlyRef.current = 0;
-              setCurrentPly(0);
-              setAnimatePieces(false);
-            }
-            setIsPlaying((prev) => !prev);
-          }}
-        >
-          {isPlaying ? <Pause size={20} /> : <Play size={20} />}
-        </button>
-
-        <button
-          type="button"
-          className="btn btn-secondary replay-btn"
-          aria-label="Next move"
-          disabled={currentPly >= replay.totalPlies || isLoadingPgn}
-          onClick={() => stepToPly(currentPly + 1)}
-        >
-          <ChevronRight size={20} />
-        </button>
-
-        <button
-          type="button"
-          className="btn btn-secondary replay-btn"
-          aria-label="Last move"
-          disabled={currentPly >= replay.totalPlies || isLoadingPgn}
-          onClick={() => stepToPly(replay.totalPlies)}
-        >
-          <ChevronsRight size={20} />
-        </button>
-      </div>
+          {activePly.isGameOver ? (
+            <p className="top-lines-empty">
+              Game finished ({activePly.terminalReason ?? 'Over'}).
+            </p>
+          ) : engineError ? (
+            <p className="top-lines-empty">{engineError}</p>
+          ) : !analysis || analysis.lines.length === 0 ? (
+            <p className="top-lines-empty">
+              {isPlaying ? 'Pause autoplay to inspect engine lines.' : 'Calculating engine lines...'}
+            </p>
+          ) : (
+            <ul className="top-lines-list">
+              {analysis.lines.slice(0, 3).map((line) => (
+                <li key={line.multipv} className="top-line-row">
+                  <span className="top-line-eval">
+                    {formatWhiteEvalLabel(line.score, null)}
+                  </span>
+                  <span className="top-line-pv">
+                    {line.sanMoves.join(' ')}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
 
       {/* Compact Move List */}
       {movePairs.length > 0 && (

@@ -86,6 +86,27 @@ export function SettingsScreen({
         </p>
         <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
           <li>
+            Chess engine:{' '}
+            <strong>Stockfish 19</strong> (lite single-threaded WASM,{' '}
+            <code>stockfish@19.0.2</code>) — GPL-3.0 (
+            <a
+              href="https://github.com/nmrugg/stockfish.js/tree/v19.0.2"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              stockfish.js v19.0.2 source
+            </a>
+            ,{' '}
+            <a
+              href="https://github.com/official-stockfish/Stockfish"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Stockfish upstream
+            </a>
+            ).
+          </li>
+          <li>
             Chess pieces: <strong>cburnett</strong> SVG set by Colin M. L. Burnett (GPLv2+, via{' '}
             <code>lichess-org/lila</code>).
           </li>

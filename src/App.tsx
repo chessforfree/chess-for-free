@@ -600,6 +600,7 @@ export function App() {
             isLoadingPgn={analyseState.isLoadingPgn}
             pgnError={analyseState.pgnError}
             soundEnabled={soundEnabled}
+            isActiveScreen={activeTab === 'analyse' && !showStartScreen}
             onToggleSound={handleToggleSound}
             onRetryLoadPgn={() => {
               if (analyseState.selectedGame) {
@@ -651,8 +652,10 @@ export function App() {
     }
   };
 
+  const isAnalyseActive = !showStartScreen && activeTab === 'analyse' && Boolean(analyseState.selectedGame);
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell${isAnalyseActive ? ' app-shell-analyse' : ''}`}>
       <Header
         activeUsername={activeUsername}
         profile={profile}

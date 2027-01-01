@@ -7,14 +7,49 @@ interface ChessBoardProps {
   readonly ply: ReplayPly;
   readonly flipped: boolean;
   readonly animatePieces: boolean;
+  readonly bestMoveArrow?: { readonly from: Square; readonly to: Square } | null;
 }
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] as const;
 const RANKS = ['8', '7', '6', '5', '4', '3', '2', '1'] as const;
 
-export function ChessBoard({ ply, flipped, animatePieces }: ChessBoardProps) {
+export function ChessBoard({
+  ply,
+  flipped,
+  animatePieces,
+  bestMoveArrow = null,
+}: ChessBoardProps) {
   const displayFiles = flipped ? [...FILES].reverse() : FILES;
   const displayRanks = flipped ? [...RANKS].reverse() : RANKS;
+
+  let arrowCoords: {
+    readonly x1: number;
+    readonly y1: number;
+    readonly x2: number;
+    readonly y2: number;
+  } | null = null;
+
+  if (bestMoveArrow && bestMoveArrow.from !== bestMoveArrow.to) {
+    const start = squareToCoords(bestMoveArrow.from, flipped);
+    const end = squareToCoords(bestMoveArrow.to, flipped);
+    const sx = start.col * 100 + 50;
+    const sy = start.row * 100 + 50;
+    const ex = end.col * 100 + 50;
+    const ey = end.row * 100 + 50;
+    const dx = ex - sx;
+    const dy = ey - sy;
+    const len = Math.hypot(dx, dy);
+    if (len > 0) {
+      // Pull back tip slightly so arrowhead sits cleanly inside destination square
+      const shorten = 18;
+      arrowCoords = {
+        x1: sx + (dx / len) * 14,
+        y1: sy + (dy / len) * 14,
+        x2: ex - (dx / len) * shorten,
+        y2: ey - (dy / len) * shorten,
+      };
+    }
+  }
 
   return (
     <div
@@ -76,7 +111,10 @@ export function ChessBoard({ ply, flipped, animatePieces }: ChessBoardProps) {
               }}
             >
               <img
-                src={CBURNETT_PIECE_URLS[code] ?? publicAssetUrl(`pieces/cburnett/${code}.svg`)}
+                src={
+                  CBURNETT_PIECE_URLS[code] ??
+                  publicAssetUrl(`pieces/cburnett/${code}.svg`)
+                }
                 alt={`${piece.color === 'w' ? 'White' : 'Black'} ${piece.type}`}
                 className="board-piece-img"
                 draggable={false}
@@ -85,6 +123,37 @@ export function ChessBoard({ ply, flipped, animatePieces }: ChessBoardProps) {
           );
         })}
       </div>
+
+      {arrowCoords && (
+        <svg
+          className="chess-board-overlay"
+          viewBox="0 0 800 800"
+          aria-hidden="true"
+        >
+          <defs>
+            <marker
+              id="best-move-arrowhead"
+              markerWidth="4.5"
+              markerHeight="4.5"
+              refX="2.2"
+              refY="2.25"
+              orient="auto"
+            >
+              <polygon points="0 0, 4.5 2.25, 0 4.5" fill="rgba(8, 154, 108, 0.92)" />
+            </marker>
+          </defs>
+          <line
+            x1={arrowCoords.x1}
+            y1={arrowCoords.y1}
+            x2={arrowCoords.x2}
+            y2={arrowCoords.y2}
+            stroke="rgba(8, 154, 108, 0.88)"
+            strokeWidth="18"
+            strokeLinecap="round"
+            markerEnd="url(#best-move-arrowhead)"
+          />
+        </svg>
+      )}
     </div>
   );
 }

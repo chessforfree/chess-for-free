@@ -8,6 +8,8 @@ export type SoundEffect =
   | 'promotion'
   | 'gameEnd';
 
+export type TerminalOutcome = 'white_win' | 'black_win' | 'draw';
+
 export interface BoardPiece {
   readonly id: string;
   readonly color: Color;
@@ -19,9 +21,11 @@ export interface ReplayPly {
   readonly ply: number;
   readonly fen: string;
   readonly san: string | null;
+  readonly uci: string | null;
   readonly from: Square | null;
   readonly to: Square | null;
   readonly color: Color | null;
+  readonly turn: Color;
   readonly isCapture: boolean;
   readonly isCastle: 'kingside' | 'queenside' | false;
   readonly isEnPassant: boolean;
@@ -29,12 +33,15 @@ export interface ReplayPly {
   readonly isCheck: boolean;
   readonly isCheckmate: boolean;
   readonly isGameOver: boolean;
+  readonly terminalOutcome: TerminalOutcome | null;
+  readonly terminalReason: string | null;
   readonly checkedKingSquare: Square | null;
   readonly soundEffect: SoundEffect | null;
   readonly pieces: readonly BoardPiece[];
 }
 
 export interface GameReplay {
+  readonly initialFen: string | null;
   readonly plies: readonly ReplayPly[];
   readonly totalPlies: number;
   readonly headers: Readonly<Record<string, string>>;
@@ -106,6 +113,34 @@ function detectCastleKind(move: Move): 'kingside' | 'queenside' | false {
     return 'queenside';
   }
   return false;
+}
+
+function detectTerminalState(chess: Chess): {
+  readonly terminalOutcome: TerminalOutcome | null;
+  readonly terminalReason: string | null;
+} {
+  if (!chess.isGameOver()) {
+    return { terminalOutcome: null, terminalReason: null };
+  }
+  if (chess.isCheckmate()) {
+    return {
+      terminalOutcome: chess.turn() === 'b' ? 'white_win' : 'black_win',
+      terminalReason: 'Checkmate',
+    };
+  }
+  if (chess.isStalemate()) {
+    return { terminalOutcome: 'draw', terminalReason: 'Stalemate' };
+  }
+  if (chess.isInsufficientMaterial()) {
+    return { terminalOutcome: 'draw', terminalReason: 'Insufficient material' };
+  }
+  if (chess.isThreefoldRepetition()) {
+    return { terminalOutcome: 'draw', terminalReason: 'Threefold repetition' };
+  }
+  if (chess.isDrawByFiftyMoves()) {
+    return { terminalOutcome: 'draw', terminalReason: '50-move rule' };
+  }
+  return { terminalOutcome: 'draw', terminalReason: 'Draw' };
 }
 
 function applyMoveToPieceMap(
@@ -196,14 +231,17 @@ export function parseGameReplay(pgn: string): GameReplay {
     const emptyBoard = new Chess();
     const initialMap = buildInitialPieceMap(emptyBoard);
     return {
+      initialFen: null,
       plies: [
         {
           ply: 0,
           fen: emptyBoard.fen(),
           san: null,
+          uci: null,
           from: null,
           to: null,
           color: null,
+          turn: emptyBoard.turn(),
           isCapture: false,
           isCastle: false,
           isEnPassant: false,
@@ -211,6 +249,8 @@ export function parseGameReplay(pgn: string): GameReplay {
           isCheck: false,
           isCheckmate: false,
           isGameOver: false,
+          terminalOutcome: null,
+          terminalReason: null,
           checkedKingSquare: null,
           soundEffect: null,
           pieces: clonePieceList(initialMap),
@@ -228,14 +268,17 @@ export function parseGameReplay(pgn: string): GameReplay {
   } catch (err) {
     const fallback = new Chess();
     return {
+      initialFen: null,
       plies: [
         {
           ply: 0,
           fen: fallback.fen(),
           san: null,
+          uci: null,
           from: null,
           to: null,
           color: null,
+          turn: fallback.turn(),
           isCapture: false,
           isCastle: false,
           isEnPassant: false,
@@ -243,6 +286,8 @@ export function parseGameReplay(pgn: string): GameReplay {
           isCheck: false,
           isCheckmate: false,
           isGameOver: false,
+          terminalOutcome: null,
+          terminalReason: null,
           checkedKingSquare: null,
           soundEffect: null,
           pieces: clonePieceList(buildInitialPieceMap(fallback)),
@@ -257,19 +302,22 @@ export function parseGameReplay(pgn: string): GameReplay {
   const headers = parsed.getHeaders();
   const verboseHistory = parsed.history({ verbose: true });
 
-  const startFen = headers['SetUp'] === '1' && headers['FEN'] ? headers['FEN'] : undefined;
+  const startFen = headers['SetUp'] === '1' && headers['FEN'] ? headers['FEN'] : null;
   const sim = startFen ? new Chess(startFen) : new Chess();
   const pieceMap = buildInitialPieceMap(sim);
 
   const initialInCheck = sim.inCheck();
+  const initialTerminal = detectTerminalState(sim);
   const plies: ReplayPly[] = [
     {
       ply: 0,
       fen: sim.fen(),
       san: null,
+      uci: null,
       from: null,
       to: null,
       color: null,
+      turn: sim.turn(),
       isCapture: false,
       isCastle: false,
       isEnPassant: false,
@@ -277,6 +325,8 @@ export function parseGameReplay(pgn: string): GameReplay {
       isCheck: initialInCheck,
       isCheckmate: sim.isCheckmate(),
       isGameOver: sim.isGameOver(),
+      terminalOutcome: initialTerminal.terminalOutcome,
+      terminalReason: initialTerminal.terminalReason,
       checkedKingSquare: initialInCheck ? findKingSquare(sim, sim.turn()) : null,
       soundEffect: null,
       pieces: clonePieceList(pieceMap),
@@ -297,14 +347,18 @@ export function parseGameReplay(pgn: string): GameReplay {
     const isCheck = sim.inCheck();
     const isCheckmate = sim.isCheckmate();
     const isGameOver = sim.isGameOver();
+    const terminal = detectTerminalState(sim);
+    const uci = `${applied.from}${applied.to}${applied.promotion ?? ''}`;
 
     plies.push({
       ply: i + 1,
       fen: sim.fen(),
       san: applied.san,
+      uci,
       from: applied.from,
       to: applied.to,
       color: applied.color,
+      turn: sim.turn(),
       isCapture: details.isCapture,
       isCastle: details.isCastle,
       isEnPassant: details.isEnPassant,
@@ -312,6 +366,8 @@ export function parseGameReplay(pgn: string): GameReplay {
       isCheck,
       isCheckmate,
       isGameOver,
+      terminalOutcome: terminal.terminalOutcome,
+      terminalReason: terminal.terminalReason,
       checkedKingSquare: isCheck ? findKingSquare(sim, sim.turn()) : null,
       soundEffect: classifyMoveSound({
         ...details,
@@ -323,11 +379,33 @@ export function parseGameReplay(pgn: string): GameReplay {
   }
 
   return {
+    initialFen: startFen,
     plies,
     totalPlies: verboseHistory.length,
     headers,
     error: null,
   };
+}
+
+/**
+ * Builds a UCI `position` command with the start position (or custom SetUp FEN)
+ * plus all moves up to `plyIndex`, so the engine detects repetitions and 50-move draws.
+ */
+export function buildUciPositionCommand(replay: GameReplay, plyIndex: number): string {
+  const clamped = clampPly(plyIndex, replay.totalPlies);
+  const moves: string[] = [];
+  for (let i = 1; i <= clamped; i += 1) {
+    const uci = replay.plies[i]?.uci;
+    if (uci) {
+      moves.push(uci);
+    }
+  }
+
+  const base = replay.initialFen
+    ? `position fen ${replay.initialFen}`
+    : 'position startpos';
+
+  return moves.length > 0 ? `${base} moves ${moves.join(' ')}` : base;
 }
 
 export function clampPly(ply: number, totalPlies: number): number {
