@@ -15,6 +15,7 @@ import {
   loadActiveUsername,
   loadSavedAccounts,
   removeSavedAccount,
+  resolveDisplayUsername,
   saveActiveUsername,
   upsertSavedAccount,
 } from './storage';
@@ -146,5 +147,30 @@ describe('per-account deletion vs Clear saved data', () => {
     expect(loadSavedAccounts()).toEqual([]);
     expect((await getCachedProfile('alice')).value).toBeNull();
     expect((await getCachedProfile('bob')).value).toBeNull();
+  });
+
+  it('upgrades already-saved lowercase accounts using url while keeping lowercase active key', async () => {
+    window.localStorage.setItem(
+      'cff_saved_accounts',
+      JSON.stringify([
+        { username: 'razkkkk', url: 'https://www.chess.com/member/Razkkkk' },
+      ]),
+    );
+    saveActiveUsername('Razkkkk');
+
+    const accounts = loadSavedAccounts();
+    expect(accounts[0]?.username).toBe('Razkkkk');
+    expect(loadActiveUsername()).toBe('razkkkk');
+    expect(resolveDisplayUsername('razkkkk', null, accounts)).toBe('Razkkkk');
+
+    // IndexedDB profile cache stores lowercase key but returns capitalized display name
+    await saveCachedProfile({
+      username: 'razkkkk',
+      playerId: 7,
+      url: 'https://www.chess.com/member/Razkkkk',
+    });
+    const cached = await getCachedProfile('razkkkk');
+    expect(cached.ok).toBe(true);
+    expect(cached.value?.username).toBe('Razkkkk');
   });
 });

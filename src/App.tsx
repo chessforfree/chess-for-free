@@ -37,6 +37,7 @@ import {
   loadSoundPreference,
   loadThemePreference,
   removeSavedAccount,
+  resolveDisplayUsername,
   resolveEffectiveTheme,
   saveActiveUsername,
   saveSoundPreference,
@@ -541,6 +542,12 @@ export function App() {
     setActiveTab(tab);
   };
 
+  const displayUsername = resolveDisplayUsername(
+    activeUsername,
+    profile?.username,
+    savedAccounts,
+  );
+
   const renderMainContent = () => {
     if (showStartScreen) {
       return (
@@ -562,6 +569,7 @@ export function App() {
         return (
           <GamesScreen
             activeUsername={activeUsername}
+            displayUsername={displayUsername}
             profile={profile}
             games={games}
             isLoading={isLoading}
@@ -607,7 +615,7 @@ export function App() {
             title="Home"
             description={
               activeUsername
-                ? `Loaded ${games.length} standard games for ${profile?.username ?? activeUsername}. Accuracy summaries and move type cards will arrive in Phase 4.`
+                ? `Loaded ${games.length} standard games for ${displayUsername ?? activeUsername}. Accuracy summaries and move type cards will arrive in Phase 4.`
                 : 'Enter a Chess.com username to get started.'
             }
             actionLabel={activeUsername ? 'View Games' : 'Enter username'}
@@ -683,11 +691,11 @@ export function App() {
         <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="logout-title">
           <div className="modal-card">
             <h2 id="logout-title" className="modal-title">
-              Log out of {profile?.username ?? activeUsername}?
+              Log out of {displayUsername ?? activeUsername}?
             </h2>
             <p className="modal-text">
               Choose whether to keep this account in your list or delete saved data for{' '}
-              <strong>{profile?.username ?? activeUsername}</strong> from this device.
+              <strong>{displayUsername ?? activeUsername}</strong> from this device.
             </p>
             <div className="modal-actions">
               <button

@@ -1,4 +1,8 @@
-import type { ChessGameSummary, GamePgnEntry } from '../chess/games';
+import {
+  extractDisplayUsername,
+  type ChessGameSummary,
+  type GamePgnEntry,
+} from '../chess/games';
 import type { ChessComProfile } from '../services/chesscom';
 
 const DB_NAME = 'chess-for-free-db';
@@ -10,6 +14,7 @@ const STORE_PGNS = 'pgns';
 const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60 * 1000;
 
 export interface CachedProfileRecord extends ChessComProfile {
+  readonly displayUsername?: string;
   readonly updatedAt: number;
 }
 
@@ -141,7 +146,19 @@ export async function getCachedProfile(
         CachedProfileRecord | undefined
       >,
     );
-    return { ok: true, value: result ?? null };
+    if (!result) {
+      return { ok: true, value: null };
+    }
+    return {
+      ok: true,
+      value: {
+        ...result,
+        username: extractDisplayUsername(
+          result.url,
+          result.displayUsername ?? result.username,
+        ),
+      },
+    };
   } catch (err) {
     return { ok: false, notice: classifyStorageError(err) };
   } finally {
@@ -157,9 +174,11 @@ export async function saveCachedProfile(
     db = await openDatabase();
     const tx = db.transaction(STORE_PROFILES, 'readwrite');
     const store = tx.objectStore(STORE_PROFILES);
+    const displayUsername = extractDisplayUsername(profile.url, profile.username);
     const record: CachedProfileRecord = {
       ...profile,
       username: profile.username.toLowerCase(),
+      displayUsername,
       updatedAt: Date.now(),
     };
     await runIdbRequest(store.put(record));

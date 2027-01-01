@@ -86,6 +86,21 @@ describe('Chess.com API client', () => {
     ]);
   });
 
+  it('recovers capitalized display username from profile url when API username is lowercase', async () => {
+    const queue = new SequentialRequestQueue();
+    const fetchImpl = vi.fn<typeof fetch>(async () =>
+      jsonResponse({
+        username: 'razkkkk',
+        player_id: 42,
+        url: 'https://www.chess.com/member/Razkkkk',
+      }),
+    );
+
+    const profile = await fetchPlayerProfile('Razkkkk', { fetchImpl }, queue);
+    expect(profile.username).toBe('Razkkkk');
+    expect(fetchImpl.mock.calls[0]?.[0]).toBe('https://api.chess.com/pub/player/razkkkk');
+  });
+
   it('maps 404 to NOT_FOUND error', async () => {
     const queue = new SequentialRequestQueue();
     const fetchImpl = vi.fn<typeof fetch>(async () => jsonResponse({}, 404));

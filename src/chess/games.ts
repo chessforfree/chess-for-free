@@ -92,6 +92,30 @@ export function normalizeUsername(raw: string): string {
   return raw.trim().toLowerCase();
 }
 
+export function extractDisplayUsername(
+  profileUrl: string | undefined,
+  fallbackUsername: string,
+): string {
+  const fallback = fallbackUsername.trim();
+  if (!profileUrl) {
+    return fallback;
+  }
+  const match = /\/member\/([^/?#]+)\/?/i.exec(profileUrl.trim());
+  if (!match || !match[1]) {
+    return fallback;
+  }
+  let extracted = match[1];
+  try {
+    extracted = decodeURIComponent(extracted);
+  } catch {
+    // Keep raw path segment if malformed percent encoding
+  }
+  if (!fallback || extracted.toLowerCase() === fallback.toLowerCase()) {
+    return extracted;
+  }
+  return fallback;
+}
+
 export type UsernameValidationResult =
   | { readonly valid: true; readonly username: string }
   | { readonly valid: false; readonly error: string };

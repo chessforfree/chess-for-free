@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   CHESSCOM_RESULT_OUTCOMES,
   extractArchiveLabel,
+  extractDisplayUsername,
   formatTimeControl,
   mapResultCodeToOutcome,
   mergeAndSortGames,
@@ -61,6 +62,16 @@ describe('validateUsername & normalizeUsername', () => {
       valid: true,
       username: 'player_1-test',
     });
+  });
+
+  it('extracts original username capitalization from Chess.com member URL', () => {
+    expect(
+      extractDisplayUsername('https://www.chess.com/member/Razkkkk', 'razkkkk'),
+    ).toBe('Razkkkk');
+    expect(
+      extractDisplayUsername('https://chess.com/member/Hikaru/', 'hikaru'),
+    ).toBe('Hikaru');
+    expect(extractDisplayUsername(undefined, 'razkkkk')).toBe('razkkkk');
   });
 });
 

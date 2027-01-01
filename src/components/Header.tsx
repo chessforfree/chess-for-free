@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { LogOut, RefreshCw, UserPlus } from 'lucide-react';
 import type { ChessComProfile } from '../services/chesscom';
-import type { SavedAccount } from '../state/storage';
+import {
+  resolveDisplayUsername,
+  type SavedAccount,
+} from '../state/storage';
 import { publicAssetUrl } from '../utils/assets';
 
 interface HeaderProps {
@@ -50,7 +53,11 @@ export function Header({
 
   const defaultMark = publicAssetUrl('logo-mark.png');
   const avatarSrc = profile?.avatar || defaultMark;
-  const displayName = profile?.username ?? activeUsername;
+  const displayName = resolveDisplayUsername(
+    activeUsername,
+    profile?.username,
+    savedAccounts,
+  );
 
   return (
     <header className="app-header">

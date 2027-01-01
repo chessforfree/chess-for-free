@@ -1,4 +1,5 @@
 import {
+  extractDisplayUsername,
   normalizeArchiveGames,
   normalizeUsername,
   type ChessComRawGame,
@@ -251,11 +252,14 @@ export async function fetchPlayerProfile(
     );
   }
 
+  const profileUrl =
+    data.url ?? `https://www.chess.com/member/${encodeURIComponent(data.username)}`;
+
   return {
-    username: data.username,
+    username: extractDisplayUsername(data.url, data.username),
     playerId: data.player_id ?? 0,
     avatar: data.avatar,
-    url: data.url ?? `https://www.chess.com/member/${encodeURIComponent(data.username)}`,
+    url: profileUrl,
     title: data.title,
     status: data.status,
   };

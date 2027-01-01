@@ -1,4 +1,4 @@
-import { normalizeUsername } from '../chess/games';
+import { extractDisplayUsername, normalizeUsername } from '../chess/games';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 
@@ -54,13 +54,18 @@ export function loadSavedAccounts(): SavedAccount[] {
     if (!Array.isArray(parsed)) {
       return [];
     }
-    return parsed.filter(
-      (item): item is SavedAccount =>
-        typeof item === 'object' &&
-        item !== null &&
-        typeof (item as SavedAccount).username === 'string' &&
-        typeof (item as SavedAccount).url === 'string',
-    );
+    return parsed
+      .filter(
+        (item): item is SavedAccount =>
+          typeof item === 'object' &&
+          item !== null &&
+          typeof (item as SavedAccount).username === 'string' &&
+          typeof (item as SavedAccount).url === 'string',
+      )
+      .map((item) => ({
+        ...item,
+        username: extractDisplayUsername(item.url, item.username),
+      }));
   } catch {
     return [];
   }
@@ -69,11 +74,33 @@ export function loadSavedAccounts(): SavedAccount[] {
 export function upsertSavedAccount(account: SavedAccount): SavedAccount[] {
   const existing = loadSavedAccounts();
   const target = normalizeUsername(account.username);
+  const displayAccount: SavedAccount = {
+    ...account,
+    username: extractDisplayUsername(account.url, account.username),
+  };
   const filtered = existing.filter((a) => normalizeUsername(a.username) !== target);
-  const updated = [account, ...filtered];
+  const updated = [displayAccount, ...filtered];
   const storage = safeGetStorage();
   storage?.setItem(SAVED_ACCOUNTS_KEY, JSON.stringify(updated));
   return updated;
+}
+
+export function resolveDisplayUsername(
+  activeUsername: string | null,
+  profileUsername: string | null | undefined,
+  savedAccounts: readonly SavedAccount[],
+): string | null {
+  if (profileUsername) {
+    return profileUsername;
+  }
+  if (!activeUsername) {
+    return null;
+  }
+  const normalized = normalizeUsername(activeUsername);
+  const matched = savedAccounts.find(
+    (acct) => normalizeUsername(acct.username) === normalized,
+  );
+  return matched ? extractDisplayUsername(matched.url, matched.username) : activeUsername;
 }
 
 export function removeSavedAccount(username: string): SavedAccount[] {

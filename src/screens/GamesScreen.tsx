@@ -32,6 +32,7 @@ export interface FailedMonthItem {
 
 interface GamesScreenProps {
   readonly activeUsername: string | null;
+  readonly displayUsername?: string | null;
   readonly profile: ChessComProfile | null;
   readonly games: readonly ChessGameSummary[];
   readonly isLoading: boolean;
@@ -62,6 +63,7 @@ function formatGameDate(unixSeconds: number): string {
 
 export function GamesScreen({
   activeUsername,
+  displayUsername,
   profile,
   games,
   isLoading,
@@ -130,7 +132,9 @@ export function GamesScreen({
             className="games-player-avatar"
           />
           <div>
-            <h1 className="games-player-title">{profile?.username ?? activeUsername}</h1>
+            <h1 className="games-player-title">
+              {profile?.username ?? displayUsername ?? activeUsername}
+            </h1>
             <p className="games-player-meta">
               {filtersActive
                 ? `${filteredGames.length} of ${games.length} games`
@@ -333,7 +337,8 @@ export function GamesScreen({
         <div className="card placeholder-card">
           <h2>No standard chess games found</h2>
           <p>
-            No completed standard chess games were found in {profile?.username ?? activeUsername}
+            No completed standard chess games were found in{' '}
+            {profile?.username ?? displayUsername ?? activeUsername}
             &apos;s public archives.
           </p>
         </div>
