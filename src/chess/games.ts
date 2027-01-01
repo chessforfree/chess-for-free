@@ -18,10 +18,10 @@ export interface ChessComRawGame {
   readonly black: ChessComGamePlayer;
 }
 
-export interface ChessGame {
+export interface ChessGameSummary {
   readonly id: string;
   readonly url: string;
-  readonly pgn: string;
+  readonly archiveUrl?: string;
   readonly endTime: number;
   readonly timeControl: string;
   readonly timeClass: string;
@@ -37,6 +37,16 @@ export interface ChessGame {
   readonly opponentResultCode: string;
   readonly outcome: GameOutcome | 'unknown';
   readonly resultDetail: string;
+}
+
+export interface ChessGame extends ChessGameSummary {
+  readonly pgn: string;
+}
+
+export interface GamePgnEntry {
+  readonly url: string;
+  readonly pgn: string;
+  readonly archiveUrl?: string;
 }
 
 /**
@@ -195,11 +205,11 @@ export function normalizeArchiveGames(
   return normalized;
 }
 
-export function mergeAndSortGames(
-  existing: readonly ChessGame[],
-  incoming: readonly ChessGame[],
-): ChessGame[] {
-  const byId = new Map<string, ChessGame>();
+export function mergeAndSortGames<T extends ChessGameSummary>(
+  existing: readonly T[],
+  incoming: readonly T[],
+): T[] {
+  const byId = new Map<string, T>();
   for (const game of existing) {
     byId.set(game.id, game);
   }
@@ -207,6 +217,35 @@ export function mergeAndSortGames(
     byId.set(game.id, game);
   }
   return Array.from(byId.values()).sort((a, b) => b.endTime - a.endTime);
+}
+
+export function toGameSummary(
+  game: ChessGame,
+  archiveUrl?: string,
+): ChessGameSummary {
+  const { pgn: _pgn, ...rest } = game;
+  return archiveUrl ? { ...rest, archiveUrl } : rest;
+}
+
+export function splitGamesAndPgns(
+  games: readonly ChessGame[],
+  archiveUrl?: string,
+): { readonly summaries: ChessGameSummary[]; readonly pgns: GamePgnEntry[] } {
+  const summaries: ChessGameSummary[] = [];
+  const pgns: GamePgnEntry[] = [];
+
+  for (const game of games) {
+    summaries.push(toGameSummary(game, archiveUrl));
+    if (game.url && game.pgn) {
+      pgns.push({
+        url: game.url,
+        pgn: game.pgn,
+        archiveUrl,
+      });
+    }
+  }
+
+  return { summaries, pgns };
 }
 
 export function formatTimeControl(timeControl: string, timeClass: string): string {

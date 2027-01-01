@@ -1,0 +1,5 @@
+cburnett SVG chess pieces
+Author: Colin M. L. Burnett
+Source: https://github.com/lichess-org/lila/tree/master/public/piece/cburnett
+License: GNU General Public License, version 2 or later (GPLv2+)
+(Also available on Wikimedia Commons under CC BY-SA 3.0 / GFDL / BSD)

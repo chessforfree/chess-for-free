@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { AlertCircle, Loader2, Search, WifiOff } from 'lucide-react';
 import type { SavedAccount } from '../state/storage';
+import { publicAssetUrl } from '../utils/assets';
 
 interface StartScreenProps {
   readonly effectiveTheme: 'light' | 'dark';
@@ -33,7 +34,10 @@ export function StartScreen({
   };
 
   const wordmarkSrc =
-    effectiveTheme === 'dark' ? '/logo-wordmark-dark.png' : '/logo-wordmark.png';
+    effectiveTheme === 'dark'
+      ? publicAssetUrl('logo-wordmark-dark.png')
+      : publicAssetUrl('logo-wordmark.png');
+  const defaultMark = publicAssetUrl('logo-mark.png');
 
   return (
     <section className="card start-hero" aria-labelledby="start-heading">
@@ -115,7 +119,7 @@ export function StartScreen({
                 onClick={() => onSelectSavedAccount(acct.username)}
               >
                 <img
-                  src={acct.avatar || '/logo-mark.png'}
+                  src={acct.avatar || defaultMark}
                   alt=""
                   className="account-chip-avatar"
                 />

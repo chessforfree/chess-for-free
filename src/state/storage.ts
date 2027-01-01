@@ -11,6 +11,7 @@ export interface SavedAccount {
 const ACTIVE_USER_KEY = 'cff_active_username';
 const SAVED_ACCOUNTS_KEY = 'cff_saved_accounts';
 const THEME_KEY = 'cff_theme';
+const SOUND_KEY = 'cff_sound_enabled';
 
 function safeGetStorage(): Storage | null {
   try {
@@ -75,6 +76,21 @@ export function upsertSavedAccount(account: SavedAccount): SavedAccount[] {
   return updated;
 }
 
+export function removeSavedAccount(username: string): SavedAccount[] {
+  const target = normalizeUsername(username);
+  const existing = loadSavedAccounts();
+  const updated = existing.filter((a) => normalizeUsername(a.username) !== target);
+  const storage = safeGetStorage();
+  if (storage) {
+    storage.setItem(SAVED_ACCOUNTS_KEY, JSON.stringify(updated));
+    const active = loadActiveUsername();
+    if (active === target) {
+      storage.removeItem(ACTIVE_USER_KEY);
+    }
+  }
+  return updated;
+}
+
 export function clearAllSavedData(): void {
   const storage = safeGetStorage();
   if (!storage) {
@@ -106,4 +122,18 @@ export function resolveEffectiveTheme(pref: ThemePreference): 'light' | 'dark' {
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   }
   return 'light';
+}
+
+export function loadSoundPreference(): boolean {
+  const storage = safeGetStorage();
+  const raw = storage?.getItem(SOUND_KEY);
+  if (raw === 'false') {
+    return false;
+  }
+  return true;
+}
+
+export function saveSoundPreference(enabled: boolean): void {
+  const storage = safeGetStorage();
+  storage?.setItem(SOUND_KEY, enabled ? 'true' : 'false');
 }

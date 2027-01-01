@@ -101,4 +101,4 @@ Label it "estimated": it will differ from Chess.com's numbers.
 | 4 | Move types, accuracy, badges, queue, Home cards | Unit tests pass for every move type |
 | 5 | What-if mode, Explain, commentary, voice | Undo and back to game always restore the right position |
 | 6 | King animations, result banner, Insights, Settings | Every result type shows correctly |
-| 7 | PWA, credits, deploy on Cloudflare Pages free tier | Installs on an Android phone |
+| 7 | PWA, credits, deploy on GitHub Pages free tier | Installs on an Android phone |

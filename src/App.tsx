@@ -1,25 +1,45 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import {
   extractArchiveLabel,
-  mergeAndSortGames,
   validateUsername,
-  type ChessGame,
+  type ChessGameSummary,
 } from './chess/games';
 import {
   ChessComApiError,
-  fetchArchiveMonth,
   fetchPlayerArchives,
   fetchPlayerProfile,
   type ChessComProfile,
   type RequestStatusEvent,
 } from './services/chesscom';
 import {
+  INITIAL_ANALYSE_STATE,
+  analyseSelectionReducer,
+  shouldResetAnalyseOnAccountLoad,
+} from './state/analyseState';
+import {
+  clearAllCache,
+  clearPlayerCache,
+  getCachedProfile,
+  saveCachedProfile,
+  streamCachedMonths,
+  type CachedMonthRecord,
+} from './state/db';
+import {
+  loadMonthsSequentially,
+  retryFailedMonth,
+  type FailedMonthItem,
+} from './state/monthLoader';
+import { createLatestPgnLoader } from './state/pgnLoader';
+import {
   clearAllSavedData,
   loadActiveUsername,
   loadSavedAccounts,
+  loadSoundPreference,
   loadThemePreference,
+  removeSavedAccount,
   resolveEffectiveTheme,
   saveActiveUsername,
+  saveSoundPreference,
   saveThemePreference,
   upsertSavedAccount,
   type SavedAccount,
@@ -28,7 +48,8 @@ import {
 import { BottomBar, type NavTab } from './components/BottomBar';
 import { Footer } from './components/Footer';
 import { Header } from './components/Header';
-import { GamesScreen, type FailedMonthItem } from './screens/GamesScreen';
+import { AnalyseScreen } from './screens/AnalyseScreen';
+import { GamesScreen } from './screens/GamesScreen';
 import { PlaceholderScreen } from './screens/PlaceholderScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { StartScreen } from './screens/StartScreen';
@@ -40,6 +61,9 @@ export function App() {
   const [effectiveTheme, setEffectiveTheme] = useState<'light' | 'dark'>(() =>
     resolveEffectiveTheme(loadThemePreference()),
   );
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() =>
+    loadSoundPreference(),
+  );
 
   const [savedAccounts, setSavedAccounts] = useState<SavedAccount[]>(() =>
     loadSavedAccounts(),
@@ -47,6 +71,8 @@ export function App() {
   const [activeUsername, setActiveUsername] = useState<string | null>(() =>
     loadActiveUsername(),
   );
+  const activeUsernameRef = useRef<string | null>(activeUsername);
+  activeUsernameRef.current = activeUsername;
 
   const [activeTab, setActiveTab] = useState<NavTab>(() =>
     loadActiveUsername() ? 'games' : 'home',
@@ -56,7 +82,7 @@ export function App() {
   );
 
   const [profile, setProfile] = useState<ChessComProfile | null>(null);
-  const [games, setGames] = useState<ChessGame[]>([]);
+  const [games, setGames] = useState<ChessGameSummary[]>([]);
   const [archiveUrls, setArchiveUrls] = useState<string[]>([]);
   const [failedMonths, setFailedMonths] = useState<FailedMonthItem[]>([]);
   const [loadingProgress, setLoadingProgress] = useState<{
@@ -68,13 +94,65 @@ export function App() {
   const [retryingMonthUrl, setRetryingMonthUrl] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [cacheNotice, setCacheNotice] = useState<string | null>(null);
   const [isOfflineError, setIsOfflineError] = useState(false);
   const [showLogoutPrompt, setShowLogoutPrompt] = useState(false);
+
+  // Selected game & on-demand PGN state for Analyse screen
+  const [analyseState, dispatchAnalyse] = useReducer(
+    analyseSelectionReducer,
+    INITIAL_ANALYSE_STATE,
+  );
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const didBootRestoreRef = useRef(false);
 
-  // Sync theme attribute on documentElement
+  const monthGamesRef = useRef<Map<string, readonly ChessGameSummary[]>>(new Map());
+  const cachedByUrlRef = useRef<Map<string, CachedMonthRecord>>(new Map());
+  const orderedArchivesRef = useRef<string[]>([]);
+  const stoppedAtIndexRef = useRef<number | null>(null);
+  const loadedCountRef = useRef<number>(0);
+  const memoryPgnsRef = useRef<Map<string, string>>(new Map());
+  const pgnLoaderRef = useRef(createLatestPgnLoader());
+
+  const rebuildFlatGames = useCallback(() => {
+    const map = monthGamesRef.current;
+    const order = orderedArchivesRef.current;
+    const seen = new Set<string>();
+    const combined: ChessGameSummary[] = [];
+
+    for (let i = 0; i < order.length; i += 1) {
+      const url = order[i];
+      if (!url) continue;
+      const list = map.get(url);
+      if (!list) continue;
+      for (let j = 0; j < list.length; j += 1) {
+        const g = list[j];
+        if (!g || seen.has(g.id)) continue;
+        seen.add(g.id);
+        combined.push(g);
+      }
+    }
+
+    if (order.length === 0 && map.size > 0) {
+      const keys = Array.from(map.keys()).sort((a, b) =>
+        extractArchiveLabel(b).localeCompare(extractArchiveLabel(a)),
+      );
+      for (const k of keys) {
+        const list = map.get(k);
+        if (!list) continue;
+        for (const g of list) {
+          if (!seen.has(g.id)) {
+            seen.add(g.id);
+            combined.push(g);
+          }
+        }
+      }
+    }
+
+    setGames(combined);
+  }, []);
+
   useEffect(() => {
     const update = () => {
       const next = resolveEffectiveTheme(themePreference);
@@ -100,64 +178,6 @@ export function App() {
     }
   }, []);
 
-  const loadMonthsSequentially = useCallback(
-    async (
-      urls: readonly string[],
-      startIndex: number,
-      username: string,
-      signal: AbortSignal,
-      initialLoadedCount: number,
-    ) => {
-      let loadedCount = initialLoadedCount;
-
-      for (let i = startIndex; i < urls.length; i += 1) {
-        if (signal.aborted) {
-          return;
-        }
-        const monthUrl = urls[i];
-        if (!monthUrl) {
-          continue;
-        }
-        const label = extractArchiveLabel(monthUrl);
-        setStatusMessage(`Loading ${label} (${i + 1} of ${urls.length})...`);
-
-        try {
-          const monthGames = await fetchArchiveMonth(monthUrl, username, {
-            signal,
-            onStatus: handleStatusEvent,
-          });
-          if (signal.aborted) {
-            return;
-          }
-          loadedCount += 1;
-          setLoadingProgress({ loadedMonths: loadedCount, totalMonths: urls.length });
-          setGames((prev) => mergeAndSortGames(prev, monthGames));
-        } catch (err) {
-          if (signal.aborted || (err instanceof ChessComApiError && err.code === 'ABORTED')) {
-            return;
-          }
-          const message =
-            err instanceof Error ? err.message : 'Failed to load this month.';
-          const code = err instanceof ChessComApiError ? err.code : 'NETWORK_ERROR';
-
-          setFailedMonths((prev) => {
-            if (prev.some((m) => m.url === monthUrl)) {
-              return prev;
-            }
-            return [...prev, { url: monthUrl, label, message, index: i }];
-          });
-
-          // If offline or rate limit exhausted, stop remaining months so the user
-          // keeps already-loaded games and can Retry from here.
-          if (code === 'OFFLINE' || code === 'RATE_LIMITED') {
-            break;
-          }
-        }
-      }
-    },
-    [handleStatusEvent],
-  );
-
   const loadPlayerAndGames = useCallback(
     async (rawUsername: string) => {
       const validation = validateUsername(rawUsername);
@@ -168,13 +188,61 @@ export function App() {
       }
 
       abortControllerRef.current?.abort();
+      pgnLoaderRef.current.cancelPending();
       const controller = new AbortController();
       abortControllerRef.current = controller;
 
       const username = validation.username;
+      if (shouldResetAnalyseOnAccountLoad(activeUsernameRef.current, username)) {
+        dispatchAnalyse({ type: 'RESET' });
+      }
       setIsLoading(true);
       setErrorMessage(null);
       setIsOfflineError(false);
+      setCacheNotice(null);
+      monthGamesRef.current = new Map();
+      cachedByUrlRef.current = new Map();
+      orderedArchivesRef.current = [];
+      stoppedAtIndexRef.current = null;
+      loadedCountRef.current = 0;
+      memoryPgnsRef.current = new Map();
+      setGames([]);
+      setFailedMonths([]);
+      setLoadingProgress(null);
+
+      // Hydrate cached profile & months first for instant startup
+      const cachedProfileRes = await getCachedProfile(username);
+      if (!cachedProfileRes.ok && cachedProfileRes.notice) {
+        setCacheNotice(cachedProfileRes.notice);
+      } else if (cachedProfileRes.value) {
+        setProfile(cachedProfileRes.value);
+      }
+
+      setStatusMessage(`Loading cached games for "${username}"...`);
+      const streamRes = await streamCachedMonths(username, {
+        batchSize: 6,
+        signal: controller.signal,
+        onBatch: (batch) => {
+          for (const rec of batch) {
+            cachedByUrlRef.current.set(rec.archiveUrl, rec);
+            monthGamesRef.current.set(rec.archiveUrl, rec.games);
+          }
+          rebuildFlatGames();
+        },
+      });
+      if (controller.signal.aborted) {
+        return;
+      }
+      if (!streamRes.ok && streamRes.notice) {
+        setCacheNotice(streamRes.notice);
+      }
+
+      if (cachedByUrlRef.current.size > 0) {
+        setActiveUsername(username);
+        setShowStartScreen(false);
+        setActiveTab('games');
+      }
+
       setStatusMessage(`Checking player "${username}"...`);
 
       try {
@@ -186,7 +254,6 @@ export function App() {
           return;
         }
 
-        // Player exists: persist active user & saved account, reset game state for fresh fetch
         saveActiveUsername(fetchedProfile.username);
         const updatedAccounts = upsertSavedAccount({
           username: fetchedProfile.username,
@@ -196,12 +263,13 @@ export function App() {
         setSavedAccounts(updatedAccounts);
         setActiveUsername(fetchedProfile.username.toLowerCase());
         setProfile(fetchedProfile);
-        setGames([]);
-        setArchiveUrls([]);
-        setFailedMonths([]);
-        setLoadingProgress(null);
         setShowStartScreen(false);
         setActiveTab('games');
+
+        const profileSaveRes = await saveCachedProfile(fetchedProfile);
+        if (!profileSaveRes.ok && profileSaveRes.notice) {
+          setCacheNotice(profileSaveRes.notice);
+        }
 
         setStatusMessage('Fetching monthly archive list...');
         const archives = await fetchPlayerArchives(fetchedProfile.username, {
@@ -212,17 +280,57 @@ export function App() {
           return;
         }
 
+        orderedArchivesRef.current = archives;
         setArchiveUrls(archives);
-        setLoadingProgress({ loadedMonths: 0, totalMonths: archives.length });
+
+        let alreadyFinishedCount = 0;
+        for (const url of archives) {
+          const rec = cachedByUrlRef.current.get(url);
+          if (rec && rec.isFinished) {
+            alreadyFinishedCount += 1;
+            monthGamesRef.current.set(url, rec.games);
+          }
+        }
+        rebuildFlatGames();
+        loadedCountRef.current = alreadyFinishedCount;
+        setLoadingProgress({
+          loadedMonths: alreadyFinishedCount,
+          totalMonths: archives.length,
+        });
 
         if (archives.length > 0) {
-          await loadMonthsSequentially(
-            archives,
-            0,
-            fetchedProfile.username,
-            controller.signal,
-            0,
-          );
+          const result = await loadMonthsSequentially({
+            urls: archives,
+            startIndex: 0,
+            username: fetchedProfile.username,
+            cachedByUrl: cachedByUrlRef.current,
+            monthGames: monthGamesRef.current,
+            memoryPgns: memoryPgnsRef.current,
+            signal: controller.signal,
+            initialLoadedCount: 0,
+            onStatusMessage: (msg) => setStatusMessage(msg),
+            onStatusEvent: handleStatusEvent,
+            onMonthLoaded: (loaded, total) => {
+              loadedCountRef.current = loaded;
+              setLoadingProgress({ loadedMonths: loaded, totalMonths: total });
+              rebuildFlatGames();
+            },
+            onMonthFailed: (item) => {
+              setFailedMonths((prev) =>
+                prev.some((m) => m.url === item.url) ? prev : [...prev, item],
+              );
+            },
+            onCacheNotice: (notice) => setCacheNotice(notice),
+          });
+          if (!controller.signal.aborted) {
+            stoppedAtIndexRef.current = result.stoppedAtIndex;
+            loadedCountRef.current = result.loadedMonths;
+            setLoadingProgress({
+              loadedMonths: result.loadedMonths,
+              totalMonths: archives.length,
+            });
+            rebuildFlatGames();
+          }
         }
       } catch (err) {
         if (
@@ -250,10 +358,9 @@ export function App() {
         }
       }
     },
-    [handleStatusEvent, loadMonthsSequentially],
+    [handleStatusEvent, rebuildFlatGames],
   );
 
-  // Restore active user and re-fetch games after page reload
   useEffect(() => {
     if (didBootRestoreRef.current) {
       return;
@@ -277,57 +384,47 @@ export function App() {
       if (!activeUsername) {
         return;
       }
+
+      abortControllerRef.current?.abort();
       const controller = new AbortController();
       abortControllerRef.current = controller;
 
+      setIsLoading(true);
       setRetryingMonthUrl(failed.url);
-      setStatusMessage(`Retrying ${failed.label}...`);
 
       try {
-        const monthGames = await fetchArchiveMonth(failed.url, activeUsername, {
+        const result = await retryFailedMonth({
+          failed,
+          urls: archiveUrls,
+          username: activeUsername,
+          stoppedAtIndex: stoppedAtIndexRef.current,
+          cachedByUrl: cachedByUrlRef.current,
+          monthGames: monthGamesRef.current,
+          memoryPgns: memoryPgnsRef.current,
           signal: controller.signal,
-          onStatus: handleStatusEvent,
+          currentLoadedCount: loadedCountRef.current,
+          onStatusMessage: (msg) => setStatusMessage(msg),
+          onStatusEvent: handleStatusEvent,
+          onMonthRecovered: (recoveredUrl, loaded, total) => {
+            loadedCountRef.current = loaded;
+            setFailedMonths((prev) => prev.filter((item) => item.url !== recoveredUrl));
+            setLoadingProgress({ loadedMonths: loaded, totalMonths: total });
+            rebuildFlatGames();
+          },
+          onMonthFailed: (item) => {
+            setFailedMonths((prev) =>
+              prev.some((m) => m.url === item.url)
+                ? prev.map((m) => (m.url === item.url ? item : m))
+                : [...prev, item],
+            );
+          },
+          onCacheNotice: (notice) => setCacheNotice(notice),
         });
-        if (controller.signal.aborted) {
-          return;
-        }
 
-        setGames((prev) => mergeAndSortGames(prev, monthGames));
-        setFailedMonths((prev) => prev.filter((item) => item.url !== failed.url));
-        setLoadingProgress((prev) =>
-          prev
-            ? { ...prev, loadedMonths: Math.min(prev.totalMonths, prev.loadedMonths + 1) }
-            : prev,
-        );
-
-        // If earlier load stopped early (e.g. offline/rate limit), resume remaining months
-        const nextIndex = failed.index + 1;
-        if (
-          nextIndex < archiveUrls.length &&
-          loadingProgress &&
-          loadingProgress.loadedMonths + 1 < archiveUrls.length
-        ) {
-          setIsLoading(true);
-          await loadMonthsSequentially(
-            archiveUrls,
-            nextIndex,
-            activeUsername,
-            controller.signal,
-            loadingProgress.loadedMonths + 1,
-          );
-        }
-      } catch (err) {
-        if (
-          !controller.signal.aborted &&
-          !(err instanceof ChessComApiError && err.code === 'ABORTED')
-        ) {
-          const message =
-            err instanceof Error ? err.message : 'Failed to load this month.';
-          setFailedMonths((prev) =>
-            prev.map((item) =>
-              item.url === failed.url ? { ...item, message } : item,
-            ),
-          );
+        if (!controller.signal.aborted) {
+          stoppedAtIndexRef.current = result.stoppedAtIndex;
+          loadedCountRef.current = result.loadedMonths;
+          rebuildFlatGames();
         }
       } finally {
         if (!controller.signal.aborted) {
@@ -337,13 +434,39 @@ export function App() {
         }
       }
     },
-    [
-      activeUsername,
-      archiveUrls,
-      handleStatusEvent,
-      loadMonthsSequentially,
-      loadingProgress,
-    ],
+    [activeUsername, archiveUrls, handleStatusEvent, rebuildFlatGames],
+  );
+
+  const loadPgnForGame = useCallback(
+    async (game: ChessGameSummary) => {
+      setShowStartScreen(false);
+      setActiveTab('analyse');
+
+      await pgnLoaderRef.current.load(
+        game,
+        activeUsername,
+        memoryPgnsRef.current,
+        handleStatusEvent,
+        {
+          onStart: (selected) => {
+            dispatchAnalyse({ type: 'LOAD_START', game: selected });
+          },
+          onSuccess: (pgn) => {
+            dispatchAnalyse({ type: 'LOAD_SUCCESS', pgn });
+          },
+          onError: (msg) => {
+            dispatchAnalyse({ type: 'LOAD_ERROR', error: msg });
+          },
+          onCacheNotice: (notice) => {
+            setCacheNotice(notice);
+          },
+          onFinally: () => {
+            dispatchAnalyse({ type: 'LOAD_DONE' });
+          },
+        },
+      );
+    },
+    [activeUsername, handleStatusEvent],
   );
 
   const handleChangeTheme = (pref: ThemePreference) => {
@@ -351,32 +474,66 @@ export function App() {
     saveThemePreference(pref);
   };
 
-  const handleLogout = (deleteSavedData: boolean) => {
-    abortControllerRef.current?.abort();
-    setShowLogoutPrompt(false);
-    setIsLoading(false);
-    setStatusMessage(null);
-    setErrorMessage(null);
-    setIsOfflineError(false);
+  const handleToggleSound = () => {
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      saveSoundPreference(next);
+      return next;
+    });
+  };
 
-    if (deleteSavedData) {
-      clearAllSavedData();
-      setSavedAccounts([]);
-    } else {
-      saveActiveUsername(null);
-    }
-
+  const resetActiveSessionState = () => {
+    monthGamesRef.current = new Map();
+    cachedByUrlRef.current = new Map();
+    orderedArchivesRef.current = [];
+    stoppedAtIndexRef.current = null;
+    loadedCountRef.current = 0;
+    memoryPgnsRef.current = new Map();
     setActiveUsername(null);
     setProfile(null);
     setGames([]);
+    dispatchAnalyse({ type: 'RESET' });
     setArchiveUrls([]);
     setFailedMonths([]);
     setLoadingProgress(null);
     setShowStartScreen(true);
   };
 
-  const handleClearSavedData = () => {
-    handleLogout(true);
+  const handleLogout = async (deleteCurrentAccountData: boolean) => {
+    abortControllerRef.current?.abort();
+    pgnLoaderRef.current.cancelPending();
+    setShowLogoutPrompt(false);
+    setIsLoading(false);
+    setRetryingMonthUrl(null);
+    setStatusMessage(null);
+    setErrorMessage(null);
+    setIsOfflineError(false);
+
+    if (deleteCurrentAccountData && activeUsername) {
+      const remaining = removeSavedAccount(activeUsername);
+      setSavedAccounts(remaining);
+      await clearPlayerCache(activeUsername);
+    } else {
+      saveActiveUsername(null);
+    }
+
+    resetActiveSessionState();
+  };
+
+  const handleClearSavedData = async () => {
+    abortControllerRef.current?.abort();
+    pgnLoaderRef.current.cancelPending();
+    setShowLogoutPrompt(false);
+    setIsLoading(false);
+    setRetryingMonthUrl(null);
+    setStatusMessage(null);
+    setErrorMessage(null);
+    setIsOfflineError(false);
+
+    clearAllSavedData();
+    setSavedAccounts([]);
+    await clearAllCache();
+    resetActiveSessionState();
   };
 
   const handleSelectTab = (tab: NavTab) => {
@@ -411,6 +568,7 @@ export function App() {
             loadingProgress={loadingProgress}
             statusMessage={statusMessage}
             errorMessage={errorMessage}
+            cacheNotice={cacheNotice}
             failedMonths={failedMonths}
             retryingMonthUrl={retryingMonthUrl}
             onRetryMonth={(m) => void handleRetryFailedMonth(m)}
@@ -419,10 +577,28 @@ export function App() {
                 void loadPlayerAndGames(activeUsername);
               }
             }}
+            onOpenGame={(game) => void loadPgnForGame(game)}
             onGoToStart={() => {
               setErrorMessage(null);
               setShowStartScreen(true);
             }}
+          />
+        );
+      case 'analyse':
+        return (
+          <AnalyseScreen
+            game={analyseState.selectedGame}
+            pgn={analyseState.selectedPgn}
+            isLoadingPgn={analyseState.isLoadingPgn}
+            pgnError={analyseState.pgnError}
+            soundEnabled={soundEnabled}
+            onToggleSound={handleToggleSound}
+            onRetryLoadPgn={() => {
+              if (analyseState.selectedGame) {
+                void loadPgnForGame(analyseState.selectedGame);
+              }
+            }}
+            onGoToGames={() => setActiveTab('games')}
           />
         );
       case 'home':
@@ -444,15 +620,6 @@ export function App() {
             }}
           />
         );
-      case 'analyse':
-        return (
-          <PlaceholderScreen
-            title="Analyse"
-            description="Interactive game replay and browser Stockfish analysis will be added in Phases 2 and 3."
-            actionLabel="Back to Games"
-            onAction={() => setActiveTab('games')}
-          />
-        );
       case 'insights':
         return (
           <PlaceholderScreen
@@ -467,7 +634,9 @@ export function App() {
           <SettingsScreen
             themePreference={themePreference}
             onChangeTheme={handleChangeTheme}
-            onClearData={handleClearSavedData}
+            soundEnabled={soundEnabled}
+            onToggleSound={handleToggleSound}
+            onClearData={() => void handleClearSavedData()}
             hasSavedData={Boolean(activeUsername || savedAccounts.length > 0)}
           />
         );
@@ -488,7 +657,10 @@ export function App() {
             setShowStartScreen(true);
           }
         }}
-        onSwitchAccount={(username) => void loadPlayerAndGames(username)}
+        onSwitchAccount={(username) => {
+          dispatchAnalyse({ type: 'RESET' });
+          void loadPlayerAndGames(username);
+        }}
         onAddAccount={() => {
           setErrorMessage(null);
           setIsOfflineError(false);
@@ -514,20 +686,21 @@ export function App() {
               Log out of {profile?.username ?? activeUsername}?
             </h2>
             <p className="modal-text">
-              Choose whether to keep your saved account list or delete saved data from this device.
+              Choose whether to keep this account in your list or delete saved data for{' '}
+              <strong>{profile?.username ?? activeUsername}</strong> from this device.
             </p>
             <div className="modal-actions">
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => handleLogout(false)}
+                onClick={() => void handleLogout(false)}
               >
-                Log out (keep saved accounts)
+                Log out (keep saved data)
               </button>
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => handleLogout(true)}
+                onClick={() => void handleLogout(true)}
               >
                 Log out &amp; delete saved data
               </button>

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { LogOut, RefreshCw, UserPlus } from 'lucide-react';
 import type { ChessComProfile } from '../services/chesscom';
 import type { SavedAccount } from '../state/storage';
+import { publicAssetUrl } from '../utils/assets';
 
 interface HeaderProps {
   readonly activeUsername: string | null;
@@ -47,14 +48,15 @@ export function Header({
     };
   }, [menuOpen]);
 
-  const avatarSrc = profile?.avatar || '/logo-mark.png';
+  const defaultMark = publicAssetUrl('logo-mark.png');
+  const avatarSrc = profile?.avatar || defaultMark;
   const displayName = profile?.username ?? activeUsername;
 
   return (
     <header className="app-header">
       <button type="button" className="header-brand" onClick={onGoHome}>
         <img
-          src="/logo-mark.png"
+          src={defaultMark}
           alt="Chess For Free knight mark"
           className="header-brand-logo"
         />
@@ -97,7 +99,7 @@ export function Header({
                       }}
                     >
                       <img
-                        src={acct.avatar || '/logo-mark.png'}
+                        src={acct.avatar || defaultMark}
                         alt=""
                         className="profile-dropdown-avatar"
                       />

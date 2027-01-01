@@ -1,9 +1,12 @@
-import { Trash2 } from 'lucide-react';
+import { Trash2, Volume2, VolumeX } from 'lucide-react';
+import { unlockAudioOnUserTap } from '../services/sound';
 import type { ThemePreference } from '../state/storage';
 
 interface SettingsScreenProps {
   readonly themePreference: ThemePreference;
   readonly onChangeTheme: (pref: ThemePreference) => void;
+  readonly soundEnabled: boolean;
+  readonly onToggleSound: () => void;
   readonly onClearData: () => void;
   readonly hasSavedData: boolean;
 }
@@ -11,6 +14,8 @@ interface SettingsScreenProps {
 export function SettingsScreen({
   themePreference,
   onChangeTheme,
+  soundEnabled,
+  onToggleSound,
   onClearData,
   hasSavedData,
 }: SettingsScreenProps) {
@@ -35,9 +40,30 @@ export function SettingsScreen({
       </div>
 
       <div className="card settings-group">
+        <h2 className="settings-title">Audio</h2>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
+          <span style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
+            Board move and game-end sounds
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            aria-pressed={soundEnabled}
+            onClick={() => {
+              unlockAudioOnUserTap();
+              onToggleSound();
+            }}
+          >
+            {soundEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
+            <span>{soundEnabled ? 'On' : 'Off'}</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="card settings-group">
         <h2 className="settings-title">Saved Data</h2>
         <p style={{ margin: 0, fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
-          Remove saved usernames and clear the active player from this browser.
+          Remove saved usernames, cached monthly archives, and PGNs from this browser.
         </p>
         <div>
           <button
@@ -53,11 +79,23 @@ export function SettingsScreen({
       </div>
 
       <div className="card settings-group">
-        <h2 className="settings-title">About</h2>
+        <h2 className="settings-title">About &amp; Credits</h2>
         <p style={{ margin: 0, fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
           Chess For Free loads public games from the Chess.com Published-Data API and runs
           in your browser at zero cost.
         </p>
+        <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
+          <li>
+            Chess pieces: <strong>cburnett</strong> SVG set by Colin M. L. Burnett (GPLv2+, via{' '}
+            <code>lichess-org/lila</code>).
+          </li>
+          <li>
+            Chess move rules &amp; PGN parsing: <strong>chess.js</strong> (BSD-2-Clause).
+          </li>
+          <li>
+            UI icons: <strong>Lucide</strong> (ISC).
+          </li>
+        </ul>
         <p style={{ margin: 0, fontSize: '0.9rem', fontWeight: 600 }}>
           Not affiliated with Chess.com.
         </p>
