@@ -1,0 +1,70 @@
+import { Trash2 } from 'lucide-react';
+import type { ThemePreference } from '../state/storage';
+
+interface SettingsScreenProps {
+  readonly themePreference: ThemePreference;
+  readonly onChangeTheme: (pref: ThemePreference) => void;
+  readonly onClearData: () => void;
+  readonly hasSavedData: boolean;
+}
+
+export function SettingsScreen({
+  themePreference,
+  onChangeTheme,
+  onClearData,
+  hasSavedData,
+}: SettingsScreenProps) {
+  return (
+    <section style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+      <div className="card settings-group">
+        <h1 className="settings-title">Appearance</h1>
+        <div className="theme-options" role="radiogroup" aria-label="Theme">
+          {(['system', 'light', 'dark'] as const).map((option) => (
+            <button
+              key={option}
+              type="button"
+              role="radio"
+              aria-checked={themePreference === option}
+              className={`theme-option-btn${themePreference === option ? ' active' : ''}`}
+              onClick={() => onChangeTheme(option)}
+            >
+              {option.charAt(0).toUpperCase() + option.slice(1)}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="card settings-group">
+        <h2 className="settings-title">Saved Data</h2>
+        <p style={{ margin: 0, fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
+          Remove saved usernames and clear the active player from this browser.
+        </p>
+        <div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={!hasSavedData}
+            onClick={onClearData}
+          >
+            <Trash2 size={15} />
+            <span>Clear saved data</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="card settings-group">
+        <h2 className="settings-title">About</h2>
+        <p style={{ margin: 0, fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
+          Chess For Free loads public games from the Chess.com Published-Data API and runs
+          in your browser at zero cost.
+        </p>
+        <p style={{ margin: 0, fontSize: '0.9rem', fontWeight: 600 }}>
+          Not affiliated with Chess.com.
+        </p>
+        <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+          Licensed under GNU GPL-3.0.
+        </p>
+      </div>
+    </section>
+  );
+}
