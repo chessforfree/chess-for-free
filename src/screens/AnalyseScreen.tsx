@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   ChevronLeft,
@@ -25,6 +25,11 @@ import { AdvantageBar } from '../components/AdvantageBar';
 import { ChessBoard } from '../components/ChessBoard';
 import { playChessSound, unlockAudioOnUserTap } from '../services/sound';
 import { StockfishEngineController, type WorkerLike } from '../services/stockfishEngine';
+import {
+  INITIAL_ENGINE_DISPLAY_STATE,
+  engineDisplayReducer,
+  resolveVisibleAnalysis,
+} from '../state/analyseState';
 import { publicAssetUrl } from '../utils/assets';
 
 interface AnalyseScreenProps {
@@ -66,9 +71,10 @@ export function AnalyseScreen({
   const [showTopLines, setShowTopLines] = useState(false);
   const [targetDepth, setTargetDepth] = useState<number>(DEFAULT_DEPTH);
 
-  const [analysis, setAnalysis] = useState<EngineAnalysis | null>(null);
-  const [isAnalyzing, setIsAnalyzing] = useState(false);
-  const [engineError, setEngineError] = useState<string | null>(null);
+  const [engineState, dispatchEngine] = useReducer(
+    engineDisplayReducer,
+    INITIAL_ENGINE_DISPLAY_STATE,
+  );
   const [isTabHidden, setIsTabHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? document.hidden : false,
   );
@@ -104,7 +110,7 @@ export function AnalyseScreen({
       setIsTabHidden(hidden);
       if (hidden) {
         engineRef.current?.stop();
-        setIsAnalyzing(false);
+        dispatchEngine({ type: 'SEARCH_STOPPED' });
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -116,7 +122,7 @@ export function AnalyseScreen({
     if (!isActiveScreen) {
       setIsPlaying(false);
       engineRef.current?.stop();
-      setIsAnalyzing(false);
+      dispatchEngine({ type: 'SEARCH_STOPPED' });
     }
   }, [isActiveScreen]);
 
@@ -127,9 +133,7 @@ export function AnalyseScreen({
     setIsPlaying(false);
     setAnimatePieces(false);
     setFlipped(game?.playerColor === 'black');
-    setAnalysis(null);
-    setEngineError(null);
-    setIsAnalyzing(false);
+    dispatchEngine({ type: 'CLEAR' });
     analysisCacheRef.current.clear();
     engineRef.current?.stop();
   }, [game?.id, game?.playerColor]);
@@ -148,33 +152,27 @@ export function AnalyseScreen({
     // Do not call engine on checkmate, stalemate, or other terminal positions
     if (activePlyObj.isGameOver) {
       engineRef.current?.stop();
-      setIsAnalyzing(false);
-      setAnalysis(null);
-      setEngineError(null);
+      dispatchEngine({ type: 'CLEAR' });
       return;
     }
 
-    // Don't start a search on every autoplay step while moving quickly
+    // Don't start a search on autoplay and clear stale analysis so old score/arrow/lines never show
     if (isPlaying) {
       engineRef.current?.stop();
-      setIsAnalyzing(false);
+      dispatchEngine({ type: 'AUTOPLAY_ACTIVE' });
       return;
     }
 
     const cacheKey = `${game.id}:${activePlyObj.ply}:${targetDepth}`;
     const cached = analysisCacheRef.current.get(cacheKey);
     if (cached) {
-      setAnalysis(cached);
-      setIsAnalyzing(false);
-      setEngineError(null);
+      dispatchEngine({ type: 'SEARCH_CACHED', analysis: cached });
       return;
     }
 
     // Stop superseded search immediately and debounce starting the next one
     engineRef.current?.stop();
-    setAnalysis(null);
-    setEngineError(null);
-    setIsAnalyzing(true);
+    dispatchEngine({ type: 'SEARCH_START' });
 
     let cancelled = false;
     const timer = window.setTimeout(() => {
@@ -191,18 +189,18 @@ export function AnalyseScreen({
         multipv: 3,
         onUpdate: (partial) => {
           if (cancelled) return;
-          setAnalysis(partial);
+          dispatchEngine({ type: 'SEARCH_UPDATE', analysis: partial });
         },
         onComplete: (finalResult) => {
           if (cancelled) return;
-          analysisCacheRef.current.set(cacheKey, finalResult);
-          setAnalysis(finalResult);
-          setIsAnalyzing(false);
+          if (finalResult.lines.length > 0) {
+            analysisCacheRef.current.set(cacheKey, finalResult);
+          }
+          dispatchEngine({ type: 'SEARCH_COMPLETE', analysis: finalResult });
         },
         onError: (msg) => {
           if (cancelled) return;
-          setEngineError(msg);
-          setIsAnalyzing(false);
+          dispatchEngine({ type: 'SEARCH_ERROR', error: msg });
         },
       });
     }, STEP_DEBOUNCE_MS);
@@ -318,13 +316,18 @@ export function AnalyseScreen({
   const activePly =
     replay.plies[clampPly(currentPly, replay.totalPlies)] ?? replay.plies[0]!;
 
-  const topLine = analysis?.lines[0] ?? null;
+  const visibleAnalysis = resolveVisibleAnalysis({
+    analysis: engineState.analysis,
+    isPlaying,
+    isGameOver: activePly.isGameOver,
+  });
+
+  const topLine = visibleAnalysis?.lines[0] ?? null;
   const bestMoveArrow =
     showBestMoveArrow &&
-    !activePly.isGameOver &&
-    analysis?.bestMoveFrom &&
-    analysis?.bestMoveTo
-      ? { from: analysis.bestMoveFrom, to: analysis.bestMoveTo }
+    visibleAnalysis?.bestMoveFrom &&
+    visibleAnalysis?.bestMoveTo
+      ? { from: visibleAnalysis.bestMoveFrom, to: visibleAnalysis.bestMoveTo }
       : null;
 
   const cycleDepth = () => {
@@ -514,10 +517,10 @@ export function AnalyseScreen({
           score={topLine?.score ?? null}
           terminalOutcome={activePly.terminalOutcome}
           terminalReason={activePly.terminalReason}
-          depth={analysis?.depth ?? 0}
+          depth={visibleAnalysis?.depth ?? 0}
           targetDepth={targetDepth}
-          isAnalyzing={isAnalyzing}
-          engineError={engineError}
+          isAnalyzing={engineState.isAnalyzing}
+          engineError={engineState.engineError}
         />
 
         {/* 4. Board Stage (flexes to fill leftover vertical space) */}
@@ -612,8 +615,8 @@ export function AnalyseScreen({
         <div className="card top-lines-card" aria-label="Top 3 engine lines">
           <div className="top-lines-header">
             <span>Top 3 lines</span>
-            {analysis?.depth ? (
-              <span className="top-lines-depth">Depth {analysis.depth}</span>
+            {visibleAnalysis?.depth ? (
+              <span className="top-lines-depth">Depth {visibleAnalysis.depth}</span>
             ) : null}
           </div>
 
@@ -621,15 +624,15 @@ export function AnalyseScreen({
             <p className="top-lines-empty">
               Game finished ({activePly.terminalReason ?? 'Over'}).
             </p>
-          ) : engineError ? (
-            <p className="top-lines-empty">{engineError}</p>
-          ) : !analysis || analysis.lines.length === 0 ? (
+          ) : engineState.engineError ? (
+            <p className="top-lines-empty">{engineState.engineError}</p>
+          ) : !visibleAnalysis || visibleAnalysis.lines.length === 0 ? (
             <p className="top-lines-empty">
               {isPlaying ? 'Pause autoplay to inspect engine lines.' : 'Calculating engine lines...'}
             </p>
           ) : (
             <ul className="top-lines-list">
-              {analysis.lines.slice(0, 3).map((line) => (
+              {visibleAnalysis.lines.slice(0, 3).map((line) => (
                 <li key={line.multipv} className="top-line-row">
                   <span className="top-line-eval">
                     {formatWhiteEvalLabel(line.score, null)}

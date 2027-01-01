@@ -1,4 +1,4 @@
-import type { Color } from 'chess.js';
+import { Chess, type Color } from 'chess.js';
 import {
   parseUciBestMoveLine,
   parseUciInfoLine,
@@ -32,6 +32,61 @@ export interface StockfishEngineOptions {
   readonly readyTimeoutMs?: number;
 }
 
+function computeExpectedMultiPvCount(fen: string, requestedMultiPv: number): number {
+  try {
+    const legalMoves = new Chess(fen).moves().length;
+    return legalMoves === 0 ? 0 : Math.min(requestedMultiPv, legalMoves);
+  } catch {
+    return requestedMultiPv;
+  }
+}
+
+function isDepthSetComplete(
+  bucket: ReadonlyMap<number, EngineLine>,
+  expectedLines: number,
+): boolean {
+  if (expectedLines <= 0) {
+    return false;
+  }
+  for (let pv = 1; pv <= expectedLines; pv += 1) {
+    if (!bucket.has(pv)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function collectOrderedLines(
+  bucket: ReadonlyMap<number, EngineLine>,
+  expectedLines: number,
+): EngineLine[] {
+  const ordered: EngineLine[] = [];
+  for (let pv = 1; pv <= expectedLines; pv += 1) {
+    const line = bucket.get(pv);
+    if (line) {
+      ordered.push(line);
+    }
+  }
+  return ordered;
+}
+
+function buildAnalysisSnapshot(
+  lines: readonly EngineLine[],
+  depth: number,
+  isFinal: boolean,
+): EngineAnalysis {
+  const topUci = lines[0]?.bestMoveUci ?? null;
+  const { from, to } = parseUciMoveSquares(topUci);
+  return {
+    depth,
+    lines,
+    bestMoveUci: topUci,
+    bestMoveFrom: from,
+    bestMoveTo: to,
+    isFinal,
+  };
+}
+
 export class StockfishEngineController {
   private readonly createWorker: () => WorkerLike;
   private readonly stopTimeoutMs: number;
@@ -44,8 +99,10 @@ export class StockfishEngineController {
   private currentSearchId = 0;
   private activeSearchId: number | null = null;
   private activeSearchContext: AnalyzePositionRequest | null = null;
-  private activeLinesByMultiPv = new Map<number, EngineLine>();
-  private activeMaxDepth = 0;
+  private activeExpectedLines = 0;
+  private stagedLinesByDepth = new Map<number, Map<number, EngineLine>>();
+  private lastCompleteDepth = 0;
+  private lastCompleteLines: readonly EngineLine[] = [];
 
   private pendingStopResolvers: Array<() => void> = [];
   private stopTimer: ReturnType<typeof setTimeout> | null = null;
@@ -109,17 +166,28 @@ export class StockfishEngineController {
       };
 
       worker.onerror = (ev) => {
+        if (this.worker !== worker) {
+          return;
+        }
         const msg = ev?.message || 'Stockfish Web Worker failed to load.';
         if (!settled) {
           finishErr(msg);
-        } else if (this.activeSearchId === this.currentSearchId && this.activeSearchContext) {
-          const ctx = this.activeSearchContext;
-          this.clearActiveSearch();
-          ctx.onError(msg);
+          return;
         }
+
+        const ctx =
+          this.activeSearchId !== null && this.activeSearchId === this.currentSearchId
+            ? this.activeSearchContext
+            : null;
+        this.recycleWorker();
+        this.flushStopWaiters();
+        ctx?.onError(msg);
       };
 
       worker.onmessage = (ev) => {
+        if (this.worker !== worker) {
+          return;
+        }
         const line = typeof ev.data === 'string' ? ev.data.trim() : '';
         if (!line) return;
 
@@ -158,7 +226,11 @@ export class StockfishEngineController {
       }
 
       if (activeId !== null && activeId === this.currentSearchId && ctx) {
-        const snapshot = this.buildAnalysisSnapshot(bestMoveParsed.bestMoveUci, true);
+        const snapshot = buildAnalysisSnapshot(
+          this.lastCompleteLines,
+          this.lastCompleteDepth,
+          true,
+        );
         this.clearActiveSearch();
         ctx.onComplete(snapshot);
       } else {
@@ -174,45 +246,45 @@ export class StockfishEngineController {
     }
 
     const info = parseUciInfoLine(line, ctx.turn, ctx.fen);
-    if (!info || info.multipv > ctx.multipv) {
+    if (
+      !info ||
+      info.multipv < 1 ||
+      info.multipv > this.activeExpectedLines ||
+      this.activeExpectedLines === 0
+    ) {
       return;
     }
 
-    // When a deeper iteration begins on multipv 1, reset shallower lines if needed or keep latest per multipv
-    this.activeLinesByMultiPv.set(info.multipv, info);
-    if (info.depth > this.activeMaxDepth) {
-      this.activeMaxDepth = info.depth;
+    let bucket = this.stagedLinesByDepth.get(info.depth);
+    if (!bucket) {
+      bucket = new Map<number, EngineLine>();
+      this.stagedLinesByDepth.set(info.depth, bucket);
     }
+    bucket.set(info.multipv, info);
 
-    const topLine = this.activeLinesByMultiPv.get(1);
-    const snapshot = this.buildAnalysisSnapshot(topLine?.bestMoveUci ?? null, false);
-    ctx.onUpdate(snapshot);
-  }
-
-  private buildAnalysisSnapshot(
-    bestMoveUci: string | null,
-    isFinal: boolean,
-  ): EngineAnalysis {
-    const lines = Array.from(this.activeLinesByMultiPv.values()).sort(
-      (a, b) => a.multipv - b.multipv,
-    );
-    const topUci = bestMoveUci ?? lines[0]?.bestMoveUci ?? null;
-    const { from, to } = parseUciMoveSquares(topUci);
-    return {
-      depth: this.activeMaxDepth,
-      lines,
-      bestMoveUci: topUci,
-      bestMoveFrom: from,
-      bestMoveTo: to,
-      isFinal,
-    };
+    if (
+      info.depth >= this.lastCompleteDepth &&
+      isDepthSetComplete(bucket, this.activeExpectedLines)
+    ) {
+      const completeLines = collectOrderedLines(bucket, this.activeExpectedLines);
+      this.lastCompleteDepth = info.depth;
+      this.lastCompleteLines = completeLines;
+      for (const stagedDepth of this.stagedLinesByDepth.keys()) {
+        if (stagedDepth < info.depth) {
+          this.stagedLinesByDepth.delete(stagedDepth);
+        }
+      }
+      ctx.onUpdate(buildAnalysisSnapshot(completeLines, info.depth, false));
+    }
   }
 
   private clearActiveSearch(): void {
     this.activeSearchId = null;
     this.activeSearchContext = null;
-    this.activeLinesByMultiPv = new Map();
-    this.activeMaxDepth = 0;
+    this.activeExpectedLines = 0;
+    this.stagedLinesByDepth = new Map();
+    this.lastCompleteDepth = 0;
+    this.lastCompleteLines = [];
   }
 
   private flushStopWaiters(): void {
@@ -313,10 +385,17 @@ export class StockfishEngineController {
 
         this.activeSearchId = searchId;
         this.activeSearchContext = request;
-        this.activeLinesByMultiPv = new Map();
-        this.activeMaxDepth = 0;
+        this.activeExpectedLines = computeExpectedMultiPvCount(
+          request.fen,
+          request.multipv,
+        );
+        this.stagedLinesByDepth = new Map();
+        this.lastCompleteDepth = 0;
+        this.lastCompleteLines = [];
 
-        this.worker.postMessage(`setoption name MultiPV value ${request.multipv}`);
+        this.worker.postMessage(
+          `setoption name MultiPV value ${Math.max(1, this.activeExpectedLines)}`,
+        );
         this.worker.postMessage(request.positionCommand);
         this.worker.postMessage(
           `go depth ${request.depth} movetime ${request.movetimeMs}`,

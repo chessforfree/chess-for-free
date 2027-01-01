@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import type { ChessGameSummary } from '../chess/games';
+import type { EngineAnalysis } from '../chess/uci';
 import {
   INITIAL_ANALYSE_STATE,
+  INITIAL_ENGINE_DISPLAY_STATE,
   analyseSelectionReducer,
+  engineDisplayReducer,
+  resolveVisibleAnalysis,
   shouldResetAnalyseOnAccountLoad,
 } from './analyseState';
 
@@ -25,6 +29,28 @@ function makeGame(id: string): ChessGameSummary {
     opponentResultCode: 'resigned',
     outcome: 'win',
     resultDetail: 'Won',
+  };
+}
+
+function makeSampleAnalysis(): EngineAnalysis {
+  return {
+    depth: 14,
+    lines: [
+      {
+        multipv: 1,
+        depth: 14,
+        score: { type: 'cp', value: 45 },
+        uciMoves: ['e2e4', 'e7e5'],
+        sanMoves: ['1. e4', 'e5'],
+        bestMoveUci: 'e2e4',
+        bestMoveFrom: 'e2',
+        bestMoveTo: 'e4',
+      },
+    ],
+    bestMoveUci: 'e2e4',
+    bestMoveFrom: 'e2',
+    bestMoveTo: 'e4',
+    isFinal: true,
   };
 }
 
@@ -59,5 +85,48 @@ describe('analyseSelectionReducer & account switching', () => {
     expect(reset.selectedPgn).toBeNull();
     expect(reset.isLoadingPgn).toBe(false);
     expect(reset.pgnError).toBeNull();
+  });
+});
+
+describe('engineDisplayReducer & autoplay visibility', () => {
+  it('clears prior score, arrow, and lines when autoplay starts so no stale analysis renders for new positions', () => {
+    const sample = makeSampleAnalysis();
+
+    let state = engineDisplayReducer(INITIAL_ENGINE_DISPLAY_STATE, {
+      type: 'SEARCH_COMPLETE',
+      analysis: sample,
+    });
+    expect(state.analysis).toEqual(sample);
+    expect(
+      resolveVisibleAnalysis({
+        analysis: state.analysis,
+        isPlaying: false,
+        isGameOver: false,
+      }),
+    ).toEqual(sample);
+
+    // Even before the effect dispatches AUTOPLAY_ACTIVE, visible analysis is suppressed on frame 0
+    expect(
+      resolveVisibleAnalysis({
+        analysis: state.analysis,
+        isPlaying: true,
+        isGameOver: false,
+      }),
+    ).toBeNull();
+
+    // Autoplay effect clears stored analysis, isAnalyzing, and errors
+    state = engineDisplayReducer(state, { type: 'AUTOPLAY_ACTIVE' });
+    expect(state.analysis).toBeNull();
+    expect(state.isAnalyzing).toBe(false);
+    expect(state.engineError).toBeNull();
+
+    // Once autoplay pauses on a new position, old analysis remains cleared until new search updates
+    expect(
+      resolveVisibleAnalysis({
+        analysis: state.analysis,
+        isPlaying: false,
+        isGameOver: false,
+      }),
+    ).toBeNull();
   });
 });

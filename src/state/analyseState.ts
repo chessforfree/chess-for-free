@@ -1,4 +1,5 @@
 import type { ChessGameSummary } from '../chess/games';
+import type { EngineAnalysis } from '../chess/uci';
 
 export interface AnalyseSelectionState {
   readonly selectedGame: ChessGameSummary | null;
@@ -61,4 +62,78 @@ export function shouldResetAnalyseOnAccountLoad(
     return true;
   }
   return currentActiveUsername.trim().toLowerCase() !== nextUsername.trim().toLowerCase();
+}
+
+export interface EngineDisplayState {
+  readonly analysis: EngineAnalysis | null;
+  readonly isAnalyzing: boolean;
+  readonly engineError: string | null;
+}
+
+export const INITIAL_ENGINE_DISPLAY_STATE: EngineDisplayState = {
+  analysis: null,
+  isAnalyzing: false,
+  engineError: null,
+};
+
+export type EngineDisplayAction =
+  | { readonly type: 'CLEAR' }
+  | { readonly type: 'AUTOPLAY_ACTIVE' }
+  | { readonly type: 'SEARCH_START' }
+  | { readonly type: 'SEARCH_STOPPED' }
+  | { readonly type: 'SEARCH_CACHED'; readonly analysis: EngineAnalysis }
+  | { readonly type: 'SEARCH_UPDATE'; readonly analysis: EngineAnalysis }
+  | { readonly type: 'SEARCH_COMPLETE'; readonly analysis: EngineAnalysis }
+  | { readonly type: 'SEARCH_ERROR'; readonly error: string };
+
+export function engineDisplayReducer(
+  state: EngineDisplayState,
+  action: EngineDisplayAction,
+): EngineDisplayState {
+  switch (action.type) {
+    case 'CLEAR':
+    case 'AUTOPLAY_ACTIVE':
+      return INITIAL_ENGINE_DISPLAY_STATE;
+    case 'SEARCH_START':
+      return {
+        analysis: null,
+        isAnalyzing: true,
+        engineError: null,
+      };
+    case 'SEARCH_STOPPED':
+      return {
+        ...state,
+        isAnalyzing: false,
+      };
+    case 'SEARCH_CACHED':
+    case 'SEARCH_COMPLETE':
+      return {
+        analysis: action.analysis,
+        isAnalyzing: false,
+        engineError: null,
+      };
+    case 'SEARCH_UPDATE':
+      return {
+        analysis: action.analysis,
+        isAnalyzing: true,
+        engineError: null,
+      };
+    case 'SEARCH_ERROR':
+      return {
+        ...state,
+        isAnalyzing: false,
+        engineError: action.error,
+      };
+  }
+}
+
+export function resolveVisibleAnalysis(params: {
+  readonly analysis: EngineAnalysis | null;
+  readonly isPlaying: boolean;
+  readonly isGameOver: boolean;
+}): EngineAnalysis | null {
+  if (params.isPlaying || params.isGameOver) {
+    return null;
+  }
+  return params.analysis;
 }
