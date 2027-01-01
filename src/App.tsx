@@ -1,16 +1,30 @@
-import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import {
+  derivePlayerGameSummary,
+  type CachedGameAnalysisRecord,
+  type PlayerGameAnalysisSummary,
+} from './chess/classification';
 import {
   extractArchiveLabel,
+  splitGamesAndPgns,
   validateUsername,
   type ChessGameSummary,
 } from './chess/games';
 import {
+  GameAnalysisCoordinator,
+  upgradeRecordAnalysisVersion,
+  type AnalysisCoordinatorStatus,
+} from './services/analysisCoordinator';
+import {
   ChessComApiError,
+  fetchArchiveMonth,
   fetchPlayerArchives,
   fetchPlayerProfile,
   type ChessComProfile,
   type RequestStatusEvent,
 } from './services/chesscom';
+import { StockfishEngineController, type WorkerLike } from './services/stockfishEngine';
+import { publicAssetUrl } from './utils/assets';
 import {
   INITIAL_ANALYSE_STATE,
   analyseSelectionReducer,
@@ -19,7 +33,10 @@ import {
 import {
   clearAllCache,
   clearPlayerCache,
+  getAllCachedAnalyses,
+  getCachedGamePgn,
   getCachedProfile,
+  saveCachedAnalysis,
   saveCachedProfile,
   streamCachedMonths,
   type CachedMonthRecord,
@@ -33,6 +50,7 @@ import { createLatestPgnLoader } from './state/pgnLoader';
 import {
   clearAllSavedData,
   loadActiveUsername,
+  loadQueuePausedPreference,
   loadSavedAccounts,
   loadSoundPreference,
   loadThemePreference,
@@ -40,6 +58,7 @@ import {
   resolveDisplayUsername,
   resolveEffectiveTheme,
   saveActiveUsername,
+  saveQueuePausedPreference,
   saveSoundPreference,
   saveThemePreference,
   upsertSavedAccount,
@@ -51,9 +70,24 @@ import { Footer } from './components/Footer';
 import { Header } from './components/Header';
 import { AnalyseScreen } from './screens/AnalyseScreen';
 import { GamesScreen } from './screens/GamesScreen';
+import { HomeScreen } from './screens/HomeScreen';
 import { PlaceholderScreen } from './screens/PlaceholderScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { StartScreen } from './screens/StartScreen';
+
+const INITIAL_QUEUE_STATUS: AnalysisCoordinatorStatus = {
+  mode: 'idle',
+  activeGameUrl: null,
+  activeOpponent: null,
+  currentDonePositions: 0,
+  currentTotalPositions: 0,
+  queuePaused: false,
+  isAnalyseActive: false,
+  isTabHidden: false,
+  lastGameDurationMs: null,
+  averageGameDurationMs: null,
+  error: null,
+};
 
 export function App() {
   const [themePreference, setThemePreference] = useState<ThemePreference>(() =>
@@ -64,6 +98,9 @@ export function App() {
   );
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() =>
     loadSoundPreference(),
+  );
+  const [queuePaused, setQueuePaused] = useState<boolean>(() =>
+    loadQueuePausedPreference(),
   );
 
   const [savedAccounts, setSavedAccounts] = useState<SavedAccount[]>(() =>
@@ -92,18 +129,34 @@ export function App() {
   } | null>(null);
 
   const [isLoading, setIsLoading] = useState(false);
+  const isLoadingRef = useRef(false);
+  isLoadingRef.current = isLoading;
   const [retryingMonthUrl, setRetryingMonthUrl] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
   const [isOfflineError, setIsOfflineError] = useState(false);
   const [showLogoutPrompt, setShowLogoutPrompt] = useState(false);
+  const [isTabHidden, setIsTabHidden] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? document.hidden : false,
+  );
 
   // Selected game & on-demand PGN state for Analyse screen
   const [analyseState, dispatchAnalyse] = useReducer(
     analyseSelectionReducer,
     INITIAL_ANALYSE_STATE,
   );
+  const [initialPlyRequest, setInitialPlyRequest] = useState<{
+    readonly ply: number | null;
+    readonly nonce: number;
+  }>({ ply: null, nonce: 0 });
+
+  const [analysesByUrl, setAnalysesByUrl] = useState<
+    Map<string, CachedGameAnalysisRecord>
+  >(() => new Map());
+  const analysesByUrlRef = useRef<Map<string, CachedGameAnalysisRecord>>(new Map());
+  const [queueStatus, setQueueStatus] =
+    useState<AnalysisCoordinatorStatus>(INITIAL_QUEUE_STATUS);
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const didBootRestoreRef = useRef(false);
@@ -115,6 +168,148 @@ export function App() {
   const loadedCountRef = useRef<number>(0);
   const memoryPgnsRef = useRef<Map<string, string>>(new Map());
   const pgnLoaderRef = useRef(createLatestPgnLoader());
+
+  const coordinatorRef = useRef<GameAnalysisCoordinator | null>(null);
+  if (!coordinatorRef.current) {
+    const engine = new StockfishEngineController({
+      createWorker: () =>
+        new Worker(
+          publicAssetUrl('stockfish/stockfish-19-lite-single.js'),
+        ) as unknown as WorkerLike,
+    });
+    coordinatorRef.current = new GameAnalysisCoordinator({
+      engine,
+      loadPgn: async (game) => {
+        const mem = memoryPgnsRef.current.get(game.url);
+        if (mem) return mem;
+
+        const cached = await getCachedGamePgn(game.url);
+        if (cached.ok && cached.value) {
+          memoryPgnsRef.current.set(game.url, cached.value);
+          return cached.value;
+        }
+
+        if (!isLoadingRef.current && game.archiveUrl && activeUsernameRef.current) {
+          try {
+            const monthGames = await fetchArchiveMonth(
+              game.archiveUrl,
+              activeUsernameRef.current,
+            );
+            const { pgns } = splitGamesAndPgns(monthGames, game.archiveUrl);
+            for (const entry of pgns) {
+              memoryPgnsRef.current.set(entry.url, entry.pgn);
+            }
+            return memoryPgnsRef.current.get(game.url) ?? null;
+          } catch {
+            return null;
+          }
+        }
+        return null;
+      },
+      saveAnalysis: async (record) => {
+        const res = await saveCachedAnalysis(record);
+        if (!res.ok && res.notice) {
+          setCacheNotice(res.notice);
+        }
+      },
+      onRecordUpdated: (record) => {
+        analysesByUrlRef.current.set(record.url, record);
+        setAnalysesByUrl((prev) => {
+          const next = new Map(prev);
+          next.set(record.url, record);
+          return next;
+        });
+      },
+      onStatusChanged: (nextStatus) => {
+        setQueueStatus(nextStatus);
+      },
+    });
+  }
+
+  useEffect(() => {
+    const coord = coordinatorRef.current;
+    return () => {
+      coord?.dispose();
+      if (coordinatorRef.current === coord) {
+        coordinatorRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleVisibility = () => {
+      setIsTabHidden(document.hidden);
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, []);
+
+  // Load saved analysis records from IndexedDB on startup & recalculate if version changed
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      const res = await getAllCachedAnalyses();
+      if (!active) return;
+      if (!res.ok && res.notice) {
+        setCacheNotice(res.notice);
+        return;
+      }
+      if (!res.value) return;
+
+      const hydrated = new Map<string, CachedGameAnalysisRecord>();
+      for (const rec of res.value) {
+        const { record, upgraded } = upgradeRecordAnalysisVersion(rec, Date.now());
+        hydrated.set(record.url, record);
+        if (upgraded) {
+          void saveCachedAnalysis(record);
+        }
+      }
+      analysesByUrlRef.current = hydrated;
+      setAnalysesByUrl(hydrated);
+      coordinatorRef.current?.setGamesAndAnalyses(games, hydrated);
+    })();
+    return () => {
+      active = false;
+    };
+    // Hydrate saved analyses once on startup
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Keep coordinator synced with loaded games & hydrated analyses
+  useEffect(() => {
+    coordinatorRef.current?.setGamesAndAnalyses(games, analysesByUrlRef.current);
+  }, [games]);
+
+  const isAnalyseActive =
+    !showStartScreen && activeTab === 'analyse' && Boolean(analyseState.selectedGame);
+
+  // Keep coordinator context synced with Analyse state, visibility, and manual pause
+  useEffect(() => {
+    coordinatorRef.current?.setContext({
+      isAnalyseActive,
+      openedGame: analyseState.selectedGame,
+      openedGamePgn: analyseState.selectedPgn,
+      isTabHidden,
+      queuePaused,
+    });
+  }, [
+    isAnalyseActive,
+    analyseState.selectedGame,
+    analyseState.selectedPgn,
+    isTabHidden,
+    queuePaused,
+  ]);
+
+  const summariesByUrl = useMemo(() => {
+    const map = new Map<string, PlayerGameAnalysisSummary>();
+    for (const g of games) {
+      const rec = analysesByUrl.get(g.url);
+      if (rec) {
+        map.set(g.url, derivePlayerGameSummary(rec, g.playerColor));
+      }
+    }
+    return map;
+  }, [games, analysesByUrl]);
 
   const rebuildFlatGames = useCallback(() => {
     const map = monthGamesRef.current;
@@ -439,9 +634,13 @@ export function App() {
   );
 
   const loadPgnForGame = useCallback(
-    async (game: ChessGameSummary) => {
+    async (game: ChessGameSummary, targetPly: number | null = null) => {
       setShowStartScreen(false);
       setActiveTab('analyse');
+      setInitialPlyRequest((prev) => ({
+        ply: targetPly,
+        nonce: prev.nonce + 1,
+      }));
 
       await pgnLoaderRef.current.load(
         game,
@@ -483,6 +682,14 @@ export function App() {
     });
   };
 
+  const handleToggleQueuePause = () => {
+    setQueuePaused((prev) => {
+      const next = !prev;
+      saveQueuePausedPreference(next);
+      return next;
+    });
+  };
+
   const resetActiveSessionState = () => {
     monthGamesRef.current = new Map();
     cachedByUrlRef.current = new Map();
@@ -494,6 +701,7 @@ export function App() {
     setProfile(null);
     setGames([]);
     dispatchAnalyse({ type: 'RESET' });
+    setInitialPlyRequest((prev) => ({ ply: null, nonce: prev.nonce + 1 }));
     setArchiveUrls([]);
     setFailedMonths([]);
     setLoadingProgress(null);
@@ -503,6 +711,7 @@ export function App() {
   const handleLogout = async (deleteCurrentAccountData: boolean) => {
     abortControllerRef.current?.abort();
     pgnLoaderRef.current.cancelPending();
+    coordinatorRef.current?.clearLivePosition(true);
     setShowLogoutPrompt(false);
     setIsLoading(false);
     setRetryingMonthUrl(null);
@@ -514,6 +723,13 @@ export function App() {
       const remaining = removeSavedAccount(activeUsername);
       setSavedAccounts(remaining);
       await clearPlayerCache(activeUsername);
+      const refreshed = await getAllCachedAnalyses();
+      if (refreshed.ok && refreshed.value) {
+        const nextMap = new Map<string, CachedGameAnalysisRecord>();
+        for (const r of refreshed.value) nextMap.set(r.url, r);
+        analysesByUrlRef.current = nextMap;
+        setAnalysesByUrl(nextMap);
+      }
     } else {
       saveActiveUsername(null);
     }
@@ -524,6 +740,7 @@ export function App() {
   const handleClearSavedData = async () => {
     abortControllerRef.current?.abort();
     pgnLoaderRef.current.cancelPending();
+    coordinatorRef.current?.clearLivePosition(true);
     setShowLogoutPrompt(false);
     setIsLoading(false);
     setRetryingMonthUrl(null);
@@ -534,6 +751,9 @@ export function App() {
     clearAllSavedData();
     setSavedAccounts([]);
     await clearAllCache();
+    const emptyMap = new Map<string, CachedGameAnalysisRecord>();
+    analysesByUrlRef.current = emptyMap;
+    setAnalysesByUrl(emptyMap);
     resetActiveSessionState();
   };
 
@@ -572,6 +792,8 @@ export function App() {
             displayUsername={displayUsername}
             profile={profile}
             games={games}
+            summariesByUrl={summariesByUrl}
+            queueStatus={queueStatus}
             isLoading={isLoading}
             loadingProgress={loadingProgress}
             statusMessage={statusMessage}
@@ -585,7 +807,7 @@ export function App() {
                 void loadPlayerAndGames(activeUsername);
               }
             }}
-            onOpenGame={(game) => void loadPgnForGame(game)}
+            onOpenGame={(game) => void loadPgnForGame(game, 0)}
             onGoToStart={() => {
               setErrorMessage(null);
               setShowStartScreen(true);
@@ -601,10 +823,19 @@ export function App() {
             pgnError={analyseState.pgnError}
             soundEnabled={soundEnabled}
             isActiveScreen={activeTab === 'analyse' && !showStartScreen}
+            coordinator={coordinatorRef.current!}
+            queueStatus={queueStatus}
+            gameSummary={
+              analyseState.selectedGame
+                ? summariesByUrl.get(analyseState.selectedGame.url) ?? null
+                : null
+            }
+            initialPly={initialPlyRequest.ply}
+            initialPlyNonce={initialPlyRequest.nonce}
             onToggleSound={handleToggleSound}
             onRetryLoadPgn={() => {
               if (analyseState.selectedGame) {
-                void loadPgnForGame(analyseState.selectedGame);
+                void loadPgnForGame(analyseState.selectedGame, initialPlyRequest.ply);
               }
             }}
             onGoToGames={() => setActiveTab('games')}
@@ -612,20 +843,18 @@ export function App() {
         );
       case 'home':
         return (
-          <PlaceholderScreen
-            title="Home"
-            description={
-              activeUsername
-                ? `Loaded ${games.length} standard games for ${displayUsername ?? activeUsername}. Accuracy summaries and move type cards will arrive in Phase 4.`
-                : 'Enter a Chess.com username to get started.'
-            }
-            actionLabel={activeUsername ? 'View Games' : 'Enter username'}
-            onAction={() => {
-              if (activeUsername) {
-                setActiveTab('games');
-              } else {
-                setShowStartScreen(true);
-              }
+          <HomeScreen
+            activeUsername={activeUsername}
+            displayUsername={displayUsername}
+            games={games}
+            summariesByUrl={summariesByUrl}
+            queueStatus={queueStatus}
+            onToggleQueuePause={handleToggleQueuePause}
+            onOpenGameAtPly={(game, ply) => void loadPgnForGame(game, ply)}
+            onGoToGames={() => setActiveTab('games')}
+            onGoToStart={() => {
+              setErrorMessage(null);
+              setShowStartScreen(true);
             }}
           />
         );
@@ -651,8 +880,6 @@ export function App() {
         );
     }
   };
-
-  const isAnalyseActive = !showStartScreen && activeTab === 'analyse' && Boolean(analyseState.selectedGame);
 
   return (
     <div className={`app-shell${isAnalyseActive ? ' app-shell-analyse' : ''}`}>

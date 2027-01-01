@@ -358,4 +358,72 @@ describe('StockfishEngineController', () => {
     expect(bestMove).toBe('a2a4');
     engine.dispose();
   });
+
+  it('sends ucinewgame and waits for readyok before position when newGame is true, and marks timedOut when depth is cut short without mate', async () => {
+    const worker = new FakeStockfishWorker();
+    const engine = new StockfishEngineController({
+      createWorker: () => worker,
+    });
+
+    let timedOutResult: boolean | undefined;
+    let mateTimedOutResult: boolean | undefined;
+
+    engine.analyzePosition({
+      positionCommand: 'position startpos',
+      fen: startFen,
+      turn: 'w',
+      depth: 12,
+      movetimeMs: 25000,
+      multipv: 3,
+      newGame: true,
+      onUpdate: vi.fn(),
+      onComplete: (a) => {
+        timedOutResult = a.timedOut;
+      },
+      onError: vi.fn(),
+    });
+
+    await vi.waitFor(() => {
+      expect(worker.sent).toContain('go depth 12 movetime 25000');
+    });
+
+    const newGameIdx = worker.sent.indexOf('ucinewgame');
+    const posIdx = worker.sent.indexOf('position startpos');
+    expect(newGameIdx).toBeGreaterThan(-1);
+    expect(posIdx).toBeGreaterThan(newGameIdx);
+
+    // Search finishes at depth 9 (< 12) without mate -> timedOut: true
+    worker.emit('info depth 9 multipv 1 score cp 20 pv e2e4');
+    worker.emit('info depth 9 multipv 2 score cp 15 pv d2d4');
+    worker.emit('info depth 9 multipv 3 score cp 10 pv g1f3');
+    worker.emit('bestmove e2e4');
+    expect(timedOutResult).toBe(true);
+
+    // Search finishes early with mate at depth 6 -> timedOut: false
+    engine.analyzePosition({
+      positionCommand: 'position startpos moves e2e4',
+      fen: e4Fen,
+      turn: 'b',
+      depth: 12,
+      movetimeMs: 25000,
+      multipv: 3,
+      onUpdate: vi.fn(),
+      onComplete: (a) => {
+        mateTimedOutResult = a.timedOut;
+      },
+      onError: vi.fn(),
+    });
+
+    await vi.waitFor(() => {
+      expect(worker.sent).toContain('position startpos moves e2e4');
+    });
+
+    worker.emit('info depth 6 multipv 1 score mate -2 pv e7e5');
+    worker.emit('info depth 6 multipv 2 score cp -200 pv c7c5');
+    worker.emit('info depth 6 multipv 3 score cp -250 pv d7d5');
+    worker.emit('bestmove e7e5');
+    expect(mateTimedOutResult).toBe(false);
+
+    engine.dispose();
+  });
 });

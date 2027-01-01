@@ -25,6 +25,7 @@ export interface EngineAnalysis {
   readonly bestMoveFrom: Square | null;
   readonly bestMoveTo: Square | null;
   readonly isFinal: boolean;
+  readonly timedOut?: boolean;
 }
 
 export function normalizeScoreToWhite(

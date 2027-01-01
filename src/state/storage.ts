@@ -151,6 +151,8 @@ export function resolveEffectiveTheme(pref: ThemePreference): 'light' | 'dark' {
   return 'light';
 }
 
+const QUEUE_PAUSED_KEY = 'cff_queue_paused';
+
 export function loadSoundPreference(): boolean {
   const storage = safeGetStorage();
   const raw = storage?.getItem(SOUND_KEY);
@@ -163,4 +165,14 @@ export function loadSoundPreference(): boolean {
 export function saveSoundPreference(enabled: boolean): void {
   const storage = safeGetStorage();
   storage?.setItem(SOUND_KEY, enabled ? 'true' : 'false');
+}
+
+export function loadQueuePausedPreference(): boolean {
+  const storage = safeGetStorage();
+  return storage?.getItem(QUEUE_PAUSED_KEY) === 'true';
+}
+
+export function saveQueuePausedPreference(paused: boolean): void {
+  const storage = safeGetStorage();
+  storage?.setItem(QUEUE_PAUSED_KEY, paused ? 'true' : 'false');
 }

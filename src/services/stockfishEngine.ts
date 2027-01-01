@@ -21,6 +21,7 @@ export interface AnalyzePositionRequest {
   readonly depth: number;
   readonly movetimeMs: number;
   readonly multipv: number;
+  readonly newGame?: boolean;
   readonly onUpdate: (analysis: EngineAnalysis) => void;
   readonly onComplete: (analysis: EngineAnalysis) => void;
   readonly onError: (message: string) => void;
@@ -74,6 +75,7 @@ function buildAnalysisSnapshot(
   lines: readonly EngineLine[],
   depth: number,
   isFinal: boolean,
+  timedOut = false,
 ): EngineAnalysis {
   const topUci = lines[0]?.bestMoveUci ?? null;
   const { from, to } = parseUciMoveSquares(topUci);
@@ -84,6 +86,7 @@ function buildAnalysisSnapshot(
     bestMoveFrom: from,
     bestMoveTo: to,
     isFinal,
+    timedOut,
   };
 }
 
@@ -105,7 +108,9 @@ export class StockfishEngineController {
   private lastCompleteLines: readonly EngineLine[] = [];
 
   private pendingStopResolvers: Array<() => void> = [];
+  private pendingReadyResolvers: Array<() => void> = [];
   private stopTimer: ReturnType<typeof setTimeout> | null = null;
+  private readySyncTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingStartQueue: Promise<void> = Promise.resolve();
 
   constructor(options: StockfishEngineOptions) {
@@ -215,6 +220,15 @@ export class StockfishEngineController {
   }
 
   private handleEngineLine(line: string): void {
+    if (line === 'readyok') {
+      if (this.readySyncTimer !== null) {
+        clearTimeout(this.readySyncTimer);
+        this.readySyncTimer = null;
+      }
+      this.flushReadyWaiters();
+      return;
+    }
+
     const activeId = this.activeSearchId;
     const ctx = this.activeSearchContext;
 
@@ -226,10 +240,16 @@ export class StockfishEngineController {
       }
 
       if (activeId !== null && activeId === this.currentSearchId && ctx) {
+        const topScore = this.lastCompleteLines[0]?.score ?? null;
+        const timedOut =
+          ctx.depth > 0 &&
+          this.lastCompleteDepth < ctx.depth &&
+          topScore?.type !== 'mate';
         const snapshot = buildAnalysisSnapshot(
           this.lastCompleteLines,
           this.lastCompleteDepth,
           true,
+          timedOut,
         );
         this.clearActiveSearch();
         ctx.onComplete(snapshot);
@@ -295,6 +315,14 @@ export class StockfishEngineController {
     }
   }
 
+  private flushReadyWaiters(): void {
+    const waiters = this.pendingReadyResolvers;
+    this.pendingReadyResolvers = [];
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+
   private stopActiveSearchAndWait(): Promise<void> {
     if (this.activeSearchId === null || !this.worker) {
       return Promise.resolve();
@@ -321,10 +349,40 @@ export class StockfishEngineController {
     });
   }
 
+  private sendNewGameAndWait(): Promise<void> {
+    if (!this.worker) {
+      return Promise.resolve();
+    }
+
+    return new Promise<void>((resolve) => {
+      this.pendingReadyResolvers.push(resolve);
+      try {
+        this.worker?.postMessage('ucinewgame');
+        this.worker?.postMessage('isready');
+      } catch {
+        this.recycleWorker();
+        this.flushReadyWaiters();
+        return;
+      }
+
+      if (this.readySyncTimer === null) {
+        this.readySyncTimer = setTimeout(() => {
+          this.readySyncTimer = null;
+          this.recycleWorker();
+          this.flushReadyWaiters();
+        }, this.stopTimeoutMs);
+      }
+    });
+  }
+
   private recycleWorker(): void {
     if (this.stopTimer !== null) {
       clearTimeout(this.stopTimer);
       this.stopTimer = null;
+    }
+    if (this.readySyncTimer !== null) {
+      clearTimeout(this.readySyncTimer);
+      this.readySyncTimer = null;
     }
     try {
       this.worker?.terminate();
@@ -334,6 +392,7 @@ export class StockfishEngineController {
     this.worker = null;
     this.readyPromise = null;
     this.clearActiveSearch();
+    this.flushReadyWaiters();
   }
 
   /**
@@ -359,7 +418,7 @@ export class StockfishEngineController {
     this.currentSearchId += 1;
     const searchId = this.currentSearchId;
 
-    // Serialize start transitions so `stop -> bestmove -> position -> go` never overlaps
+    // Serialize start transitions so `stop -> bestmove -> (ucinewgame -> isready -> readyok) -> position -> go` never overlaps
     this.pendingStartQueue = this.pendingStartQueue.then(async () => {
       if (this.disposed || searchId !== this.currentSearchId) {
         return;
@@ -381,6 +440,19 @@ export class StockfishEngineController {
         }
         if (this.disposed || searchId !== this.currentSearchId || !this.worker) {
           return;
+        }
+
+        if (request.newGame) {
+          await this.sendNewGameAndWait();
+          if (this.disposed || searchId !== this.currentSearchId) {
+            return;
+          }
+          if (!this.worker) {
+            await this.ensureReady();
+          }
+          if (this.disposed || searchId !== this.currentSearchId || !this.worker) {
+            return;
+          }
         }
 
         this.activeSearchId = searchId;
@@ -417,5 +489,6 @@ export class StockfishEngineController {
     this.currentSearchId += 1;
     this.recycleWorker();
     this.flushStopWaiters();
+    this.flushReadyWaiters();
   }
 }

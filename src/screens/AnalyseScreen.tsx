@@ -14,6 +14,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import type { PlayerGameAnalysisSummary } from '../chess/classification';
 import type { ChessGameSummary } from '../chess/games';
 import {
   buildUciPositionCommand,
@@ -23,14 +24,17 @@ import {
 import { formatWhiteEvalLabel, type EngineAnalysis } from '../chess/uci';
 import { AdvantageBar } from '../components/AdvantageBar';
 import { ChessBoard } from '../components/ChessBoard';
+import { MOVE_BADGE_META, MoveBadge } from '../components/MoveBadge';
+import type {
+  AnalysisCoordinatorStatus,
+  GameAnalysisCoordinator,
+} from '../services/analysisCoordinator';
 import { playChessSound, unlockAudioOnUserTap } from '../services/sound';
-import { StockfishEngineController, type WorkerLike } from '../services/stockfishEngine';
 import {
   INITIAL_ENGINE_DISPLAY_STATE,
   engineDisplayReducer,
   resolveVisibleAnalysis,
 } from '../state/analyseState';
-import { publicAssetUrl } from '../utils/assets';
 
 interface AnalyseScreenProps {
   readonly game: ChessGameSummary | null;
@@ -39,6 +43,11 @@ interface AnalyseScreenProps {
   readonly pgnError: string | null;
   readonly soundEnabled: boolean;
   readonly isActiveScreen: boolean;
+  readonly coordinator: GameAnalysisCoordinator;
+  readonly queueStatus: AnalysisCoordinatorStatus;
+  readonly gameSummary: PlayerGameAnalysisSummary | null;
+  readonly initialPly: number | null;
+  readonly initialPlyNonce: number;
   readonly onToggleSound: () => void;
   readonly onRetryLoadPgn: () => void;
   readonly onGoToGames: () => void;
@@ -56,6 +65,11 @@ export function AnalyseScreen({
   pgnError,
   soundEnabled,
   isActiveScreen,
+  coordinator,
+  queueStatus,
+  gameSummary,
+  initialPly,
+  initialPlyNonce,
   onToggleSound,
   onRetryLoadPgn,
   onGoToGames,
@@ -79,66 +93,48 @@ export function AnalyseScreen({
     typeof document !== 'undefined' ? document.hidden : false,
   );
 
-  const engineRef = useRef<StockfishEngineController | null>(null);
   const analysisCacheRef = useRef<Map<string, EngineAnalysis>>(new Map());
   const moveListRef = useRef<HTMLDivElement | null>(null);
 
   const replay = useMemo(() => parseGameReplay(pgn ?? ''), [pgn]);
 
-  // Lazily manage Stockfish Web Worker lifecycle
-  const getOrCreateEngine = useCallback(() => {
-    if (!engineRef.current) {
-      engineRef.current = new StockfishEngineController({
-        createWorker: () =>
-          new Worker(publicAssetUrl('stockfish/stockfish-19-lite-single.js')) as unknown as WorkerLike,
-      });
-    }
-    return engineRef.current;
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      engineRef.current?.dispose();
-      engineRef.current = null;
-    };
-  }, []);
-
-  // Track tab visibility and stop engine immediately when tab is hidden
+  // Track tab visibility and stop live engine immediately when tab is hidden
   useEffect(() => {
     const handleVisibilityChange = () => {
       const hidden = document.hidden;
       setIsTabHidden(hidden);
       if (hidden) {
-        engineRef.current?.stop();
+        coordinator.clearLivePosition(true);
         dispatchEngine({ type: 'SEARCH_STOPPED' });
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-  }, []);
+  }, [coordinator]);
 
-  // Stop engine immediately when leaving Analyse screen
+  // Stop live position search immediately when leaving Analyse screen
   useEffect(() => {
     if (!isActiveScreen) {
       setIsPlaying(false);
-      engineRef.current?.stop();
+      coordinator.clearLivePosition(true);
       dispatchEngine({ type: 'SEARCH_STOPPED' });
     }
-  }, [isActiveScreen]);
+  }, [isActiveScreen, coordinator]);
 
-  // Reset ply and orient board from player's side when game changes
+  // Reset ply (or jump to initialPly when PGN is ready) and orient board when game changes
   useEffect(() => {
-    currentPlyRef.current = 0;
-    setCurrentPly(0);
+    const startPly = clampPly(initialPly ?? 0, replay.totalPlies);
+    currentPlyRef.current = startPly;
+    setCurrentPly(startPly);
     setIsPlaying(false);
     setAnimatePieces(false);
     setFlipped(game?.playerColor === 'black');
     dispatchEngine({ type: 'CLEAR' });
     analysisCacheRef.current.clear();
-    engineRef.current?.stop();
-  }, [game?.id, game?.playerColor]);
+    coordinator.clearLivePosition(true);
+  }, [game?.id, game?.playerColor, initialPly, initialPlyNonce, replay.totalPlies, coordinator]);
 
-  // Trigger Stockfish analysis for the active position
+  // Trigger Priority 1 live Stockfish analysis for the active viewed position
   useEffect(() => {
     if (!game || !pgn || isLoadingPgn || pgnError || !isActiveScreen || isTabHidden) {
       return;
@@ -151,14 +147,14 @@ export function AnalyseScreen({
 
     // Do not call engine on checkmate, stalemate, or other terminal positions
     if (activePlyObj.isGameOver) {
-      engineRef.current?.stop();
+      coordinator.clearLivePosition(true);
       dispatchEngine({ type: 'CLEAR' });
       return;
     }
 
     // Don't start a search on autoplay and clear stale analysis so old score/arrow/lines never show
     if (isPlaying) {
-      engineRef.current?.stop();
+      coordinator.clearLivePosition(true);
       dispatchEngine({ type: 'AUTOPLAY_ACTIVE' });
       return;
     }
@@ -166,21 +162,22 @@ export function AnalyseScreen({
     const cacheKey = `${game.id}:${activePlyObj.ply}:${targetDepth}`;
     const cached = analysisCacheRef.current.get(cacheKey);
     if (cached) {
+      coordinator.clearLivePosition(false);
       dispatchEngine({ type: 'SEARCH_CACHED', analysis: cached });
       return;
     }
 
-    // Stop superseded search immediately and debounce starting the next one
-    engineRef.current?.stop();
+    // Clear prior live request and debounce starting the next Priority 1 live search
+    coordinator.clearLivePosition(true);
     dispatchEngine({ type: 'SEARCH_START' });
 
     let cancelled = false;
     const timer = window.setTimeout(() => {
       if (cancelled) return;
-      const engine = getOrCreateEngine();
       const positionCommand = buildUciPositionCommand(replay, activePlyObj.ply);
 
-      engine.analyzePosition({
+      coordinator.requestLivePosition({
+        gameUrl: game.url,
         positionCommand,
         fen: activePlyObj.fen,
         turn: activePlyObj.turn,
@@ -220,7 +217,7 @@ export function AnalyseScreen({
     currentPly,
     targetDepth,
     replay,
-    getOrCreateEngine,
+    coordinator,
   ]);
 
   const stepToPly = useCallback(
@@ -316,6 +313,12 @@ export function AnalyseScreen({
   const activePly =
     replay.plies[clampPly(currentPly, replay.totalPlies)] ?? replay.plies[0]!;
 
+  const classifiedPly =
+    activePly.ply > 0 && gameSummary
+      ? gameSummary.plies.find((p) => p.ply === activePly.ply) ?? null
+      : null;
+  const moveBadge = classifiedPly?.classification ?? null;
+
   const visibleAnalysis = resolveVisibleAnalysis({
     analysis: engineState.analysis,
     isPlaying,
@@ -391,11 +394,16 @@ export function AnalyseScreen({
         color: 'White',
       };
 
+  const badgeLabel = moveBadge ? `${MOVE_BADGE_META[moveBadge].label} · ` : '';
   const commentaryStatus = activePly.terminalReason
     ? `${activePly.terminalReason}${activePly.san ? ` · ${activePly.san}` : ''}`
     : activePly.san
-      ? `Move ${Math.ceil(activePly.ply / 2)}${activePly.ply % 2 === 1 ? '.' : '...'} ${activePly.san}`
+      ? `${badgeLabel}${Math.ceil(activePly.ply / 2)}${activePly.ply % 2 === 1 ? '.' : '...'} ${activePly.san}`
       : 'Start position';
+  const showGameClassifyProgress =
+    queueStatus.mode === 'opened_game' &&
+    queueStatus.activeGameUrl === game.url &&
+    queueStatus.currentTotalPositions > 0;
 
   return (
     <section className="analyse-screen">
@@ -476,7 +484,15 @@ export function AnalyseScreen({
 
         {/* 2. Reserved Commentary Row (Phase 5 commentary & Explain slot) */}
         <div className="card commentary-slot" aria-label="Move summary">
-          <span className="commentary-slot-text">{commentaryStatus}</span>
+          <span className="commentary-badge-pill">
+            {moveBadge && <MoveBadge classification={moveBadge} size="inline" />}
+            <span className="commentary-slot-text">{commentaryStatus}</span>
+          </span>
+          {showGameClassifyProgress && (
+            <span className="analyse-ply-counter">
+              D12 {queueStatus.currentDonePositions}/{queueStatus.currentTotalPositions}
+            </span>
+          )}
         </div>
 
         {isLoadingPgn && (
@@ -537,6 +553,7 @@ export function AnalyseScreen({
               flipped={flipped}
               animatePieces={animatePieces}
               bestMoveArrow={bestMoveArrow}
+              moveBadge={moveBadge}
             />
           </div>
 

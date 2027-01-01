@@ -19,7 +19,10 @@ import {
   type ResultFilter,
   type TimeClassFilter,
 } from '../chess/filters';
+import type { PlayerGameAnalysisSummary } from '../chess/classification';
 import { formatTimeControl, type ChessGameSummary } from '../chess/games';
+import { MoveBadge } from '../components/MoveBadge';
+import type { AnalysisCoordinatorStatus } from '../services/analysisCoordinator';
 import type { ChessComProfile } from '../services/chesscom';
 import { publicAssetUrl } from '../utils/assets';
 
@@ -35,6 +38,8 @@ interface GamesScreenProps {
   readonly displayUsername?: string | null;
   readonly profile: ChessComProfile | null;
   readonly games: readonly ChessGameSummary[];
+  readonly summariesByUrl: ReadonlyMap<string, PlayerGameAnalysisSummary>;
+  readonly queueStatus: AnalysisCoordinatorStatus;
   readonly isLoading: boolean;
   readonly loadingProgress: { readonly loadedMonths: number; readonly totalMonths: number } | null;
   readonly statusMessage: string | null;
@@ -66,6 +71,8 @@ export function GamesScreen({
   displayUsername,
   profile,
   games,
+  summariesByUrl,
+  queueStatus,
   isLoading,
   loadingProgress,
   statusMessage,
@@ -365,6 +372,13 @@ export function GamesScreen({
                     ? 'loss'
                     : 'draw';
 
+              const summary = summariesByUrl.get(game.url);
+              const isActivelyAnalysing = queueStatus.activeGameUrl === game.url;
+              const firstColType =
+                summary && summary.moveCounts.brilliant > 0 ? 'brilliant' : 'great';
+              const thirdColType =
+                summary && summary.moveCounts.blunder > 0 ? 'blunder' : 'excellent';
+
               return (
                 <li key={game.id} className="game-row-item">
                   <div
@@ -420,6 +434,46 @@ export function GamesScreen({
                           <span>Chess.com</span>
                           <ExternalLink size={13} />
                         </a>
+                      )}
+                    </div>
+
+                    <div className="game-analysis-row">
+                      {summary?.isComplete ? (
+                        <>
+                          <span className="game-accuracy-pill">
+                            {summary.estimatedAccuracy !== null
+                              ? `${summary.estimatedAccuracy.toFixed(1)}% est.`
+                              : 'Estimated: —'}
+                          </span>
+                          <div className="game-counts-group">
+                            <span
+                              className="game-count-chip"
+                              title={firstColType === 'brilliant' ? 'Brilliant' : 'Great'}
+                            >
+                              <MoveBadge classification={firstColType} size="inline" />
+                              <span>{summary.moveCounts[firstColType]}</span>
+                            </span>
+                            <span className="game-count-chip" title="Best">
+                              <MoveBadge classification="best" size="inline" />
+                              <span>{summary.moveCounts.best}</span>
+                            </span>
+                            <span
+                              className="game-count-chip"
+                              title={thirdColType === 'blunder' ? 'Blunder' : 'Excellent'}
+                            >
+                              <MoveBadge classification={thirdColType} size="inline" />
+                              <span>{summary.moveCounts[thirdColType]}</span>
+                            </span>
+                          </div>
+                        </>
+                      ) : (
+                        <span className="game-status-unanalysed">
+                          {isActivelyAnalysing && queueStatus.currentTotalPositions > 0
+                            ? `Analysing (${queueStatus.currentDonePositions}/${queueStatus.currentTotalPositions})…`
+                            : queueStatus.queuePaused
+                              ? 'Not analysed · Queue paused'
+                              : 'Not analysed · Queued'}
+                        </span>
                       )}
                     </div>
                   </div>

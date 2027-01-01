@@ -67,7 +67,7 @@ Sound, voice, commentary, theme, analysis depth, clear data, About and credits.
 ## Analysis
 - Engine: Stockfish lite, single-threaded WASM.
 - Background queue, newest first, with pause and progress. Analyse on opening a game if not done. Save results so no game is analysed twice.
-- Queue depth 12. Open game depth 18, MultiPV 3.
+- Saved move labels and accuracy always use depth 12, MultiPV 3 (whether from the queue or Analyse). Live display in Analyse may search deeper (default depth 18) without changing saved labels.
 
 ### Move types (our own approximation)
 Win% = 50 + 50 * (2 / (1 + exp(-0.00368208 * centipawns)) - 1), from the mover's side. Mate = 100 or 0.

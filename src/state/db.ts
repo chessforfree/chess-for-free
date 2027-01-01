@@ -3,13 +3,15 @@ import {
   type ChessGameSummary,
   type GamePgnEntry,
 } from '../chess/games';
+import type { CachedGameAnalysisRecord } from '../chess/classification';
 import type { ChessComProfile } from '../services/chesscom';
 
 const DB_NAME = 'chess-for-free-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_PROFILES = 'profiles';
 const STORE_MONTHS = 'months';
 const STORE_PGNS = 'pgns';
+const STORE_ANALYSES = 'analyses';
 
 const FORTY_EIGHT_HOURS_MS = 48 * 60 * 60 * 1000;
 
@@ -111,6 +113,9 @@ function openDatabase(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_PGNS)) {
         const pgns = db.createObjectStore(STORE_PGNS, { keyPath: 'url' });
         pgns.createIndex('by_archive', 'archiveUrl', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_ANALYSES)) {
+        db.createObjectStore(STORE_ANALYSES, { keyPath: 'url' });
       }
     };
 
@@ -301,6 +306,66 @@ export async function getCachedGamePgn(
   }
 }
 
+export async function getCachedAnalysis(
+  url: string,
+): Promise<CacheOperationResult<CachedGameAnalysisRecord | null>> {
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openDatabase();
+    const tx = db.transaction(STORE_ANALYSES, 'readonly');
+    const store = tx.objectStore(STORE_ANALYSES);
+    const rec = await runIdbRequest(
+      store.get(url) as IDBRequest<CachedGameAnalysisRecord | undefined>,
+    );
+    return { ok: true, value: rec ?? null };
+  } catch (err) {
+    return { ok: false, notice: classifyStorageError(err) };
+  } finally {
+    db?.close();
+  }
+}
+
+export async function saveCachedAnalysis(
+  record: CachedGameAnalysisRecord,
+): Promise<CacheOperationResult<void>> {
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openDatabase();
+    const tx = db.transaction(STORE_ANALYSES, 'readwrite');
+    tx.objectStore(STORE_ANALYSES).put(record);
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Save analysis failed'));
+      tx.onabort = () => reject(tx.error ?? new Error('Save analysis aborted'));
+    });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, notice: classifyStorageError(err) };
+  } finally {
+    db?.close();
+  }
+}
+
+export async function getAllCachedAnalyses(): Promise<
+  CacheOperationResult<CachedGameAnalysisRecord[]>
+> {
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openDatabase();
+    const tx = db.transaction(STORE_ANALYSES, 'readonly');
+    const all = await runIdbRequest(
+      tx.objectStore(STORE_ANALYSES).getAll() as IDBRequest<
+        CachedGameAnalysisRecord[]
+      >,
+    );
+    return { ok: true, value: all };
+  } catch (err) {
+    return { ok: false, notice: classifyStorageError(err) };
+  } finally {
+    db?.close();
+  }
+}
+
 export async function clearPlayerCache(
   username: string,
 ): Promise<CacheOperationResult<void>> {
@@ -308,24 +373,54 @@ export async function clearPlayerCache(
   let db: IDBDatabase | null = null;
   try {
     db = await openDatabase();
-    const tx = db.transaction([STORE_PROFILES, STORE_MONTHS, STORE_PGNS], 'readwrite');
+    const tx = db.transaction(
+      [STORE_PROFILES, STORE_MONTHS, STORE_PGNS, STORE_ANALYSES],
+      'readwrite',
+    );
     const profilesStore = tx.objectStore(STORE_PROFILES);
     const monthsStore = tx.objectStore(STORE_MONTHS);
     const pgnsStore = tx.objectStore(STORE_PGNS);
+    const analysesStore = tx.objectStore(STORE_ANALYSES);
 
     profilesStore.delete(normalized);
 
-    const monthsIndex = monthsStore.index('by_username');
-    const months = await runIdbRequest(
-      monthsIndex.getAll(normalized) as IDBRequest<CachedMonthRecord[]>,
+    const allMonths = await runIdbRequest(
+      monthsStore.getAll() as IDBRequest<CachedMonthRecord[]>,
     );
 
+    const protectedUrls = new Set<string>();
+    const playerMonths: CachedMonthRecord[] = [];
+    for (const m of allMonths) {
+      if (m.username.toLowerCase() === normalized) {
+        playerMonths.push(m);
+      } else {
+        for (const g of m.games) {
+          if (g.url) {
+            protectedUrls.add(g.url);
+          }
+        }
+      }
+    }
+
+    const candidateUrls = new Set<string>();
     const pgnIndex = pgnsStore.index('by_archive');
-    for (const m of months) {
+    for (const m of playerMonths) {
       monthsStore.delete(m.archiveUrl);
+      for (const g of m.games) {
+        if (g.url) {
+          candidateUrls.add(g.url);
+        }
+      }
       const pgnKeys = await runIdbRequest(pgnIndex.getAllKeys(m.archiveUrl));
       for (const key of pgnKeys) {
-        pgnsStore.delete(key);
+        candidateUrls.add(String(key));
+      }
+    }
+
+    for (const url of candidateUrls) {
+      if (!protectedUrls.has(url)) {
+        pgnsStore.delete(url);
+        analysesStore.delete(url);
       }
     }
 
@@ -347,10 +442,14 @@ export async function clearAllCache(): Promise<CacheOperationResult<void>> {
   let db: IDBDatabase | null = null;
   try {
     db = await openDatabase();
-    const tx = db.transaction([STORE_PROFILES, STORE_MONTHS, STORE_PGNS], 'readwrite');
+    const tx = db.transaction(
+      [STORE_PROFILES, STORE_MONTHS, STORE_PGNS, STORE_ANALYSES],
+      'readwrite',
+    );
     tx.objectStore(STORE_PROFILES).clear();
     tx.objectStore(STORE_MONTHS).clear();
     tx.objectStore(STORE_PGNS).clear();
+    tx.objectStore(STORE_ANALYSES).clear();
 
     await new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => resolve();

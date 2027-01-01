@@ -2,11 +2,16 @@ import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { DEFAULT_GAMES_FILTERS, filterGames } from '../chess/filters';
 import type { ChessGameSummary, GamePgnEntry } from '../chess/games';
+import { ANALYSIS_VERSION, type CachedGameAnalysisRecord } from '../chess/classification';
 import {
   clearAllCache,
+  clearPlayerCache,
+  getAllCachedAnalyses,
+  getCachedAnalysis,
   getCachedGamePgn,
   getMonthEndUtcMs,
   isMonthFinishedAtFetch,
+  saveCachedAnalysis,
   saveCachedMonthAndPgns,
   streamCachedMonths,
   type CachedMonthRecord,
@@ -214,4 +219,190 @@ describe('IndexedDB cache & 150-month / 25,000-game scale', () => {
     expect(filterMs).toBeLessThan(1000);
     expect(hydrateMs).toBeLessThan(10000);
   }, 15000);
+
+  it('upgrades from IndexedDB v1 to v2 without losing existing profiles, months, or PGNs', async () => {
+    await new Promise<void>((resolve, reject) => {
+      const del = indexedDB.deleteDatabase('chess-for-free-db');
+      del.onsuccess = () => resolve();
+      del.onerror = () => reject(del.error);
+    });
+
+    // Create and seed genuine v1 database
+    await new Promise<void>((resolve, reject) => {
+      const req = indexedDB.open('chess-for-free-db', 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        db.createObjectStore('profiles', { keyPath: 'username' });
+        const months = db.createObjectStore('months', { keyPath: 'archiveUrl' });
+        months.createIndex('by_username', 'username', { unique: false });
+        const pgns = db.createObjectStore('pgns', { keyPath: 'url' });
+        pgns.createIndex('by_archive', 'archiveUrl', { unique: false });
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction(['profiles', 'months', 'pgns'], 'readwrite');
+        tx.objectStore('profiles').put({
+          username: 'razkkkk',
+          url: 'https://www.chess.com/member/Razkkkk',
+          updatedAt: 1000,
+        });
+        tx.objectStore('months').put({
+          archiveUrl: 'https://api.chess.com/pub/player/razkkkk/games/2026/12',
+          username: 'razkkkk',
+          yearMonth: '2026-12',
+          isFinished: true,
+          fetchedAt: 1000,
+          games: [
+            {
+              id: 'https://www.chess.com/game/live/legacy-1',
+              url: 'https://www.chess.com/game/live/legacy-1',
+              archiveUrl: 'https://api.chess.com/pub/player/razkkkk/games/2026/12',
+              endTime: 1796000000,
+              timeControl: '180',
+              timeClass: 'blitz',
+              rated: true,
+              playerColor: 'white',
+              playerUsername: 'Razkkkk',
+              playerRating: 1500,
+              opponentUsername: 'Opp',
+              opponentRating: 1500,
+              whiteResult: 'win',
+              blackResult: 'resigned',
+              playerResultCode: 'win',
+              opponentResultCode: 'resigned',
+              outcome: 'win',
+              resultDetail: 'Won',
+            },
+          ],
+        });
+        tx.objectStore('pgns').put({
+          url: 'https://www.chess.com/game/live/legacy-1',
+          pgn: '1. e4 e5 1-0',
+          archiveUrl: 'https://api.chess.com/pub/player/razkkkk/games/2026/12',
+          savedAt: 1000,
+        });
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => reject(tx.error);
+      };
+      req.onerror = () => reject(req.error);
+    });
+
+    // Now access via v2 helpers -> must upgrade non-destructively
+    const monthsRes = await streamCachedMonths('razkkkk', { onBatch: () => undefined });
+    expect(monthsRes.ok).toBe(true);
+    expect(monthsRes.value).toHaveLength(1);
+    expect(monthsRes.value![0]!.games[0]!.url).toBe('https://www.chess.com/game/live/legacy-1');
+
+    const pgnRes = await getCachedGamePgn('https://www.chess.com/game/live/legacy-1');
+    expect(pgnRes.ok).toBe(true);
+    expect(pgnRes.value).toBe('1. e4 e5 1-0');
+
+    const rec: CachedGameAnalysisRecord = {
+      url: 'https://www.chess.com/game/live/legacy-1',
+      analysisVersion: ANALYSIS_VERSION,
+      depth: 12,
+      totalPlies: 2,
+      positions: {},
+      pliesMeta: {},
+      activeElapsedMs: 500,
+      isComplete: true,
+      completedAt: 2000,
+      updatedAt: 2000,
+    };
+    const saveAnRes = await saveCachedAnalysis(rec);
+    expect(saveAnRes.ok).toBe(true);
+    const getAnRes = await getCachedAnalysis('https://www.chess.com/game/live/legacy-1');
+    expect(getAnRes.ok).toBe(true);
+    expect(getAnRes.value?.isComplete).toBe(true);
+  });
+
+  it('preserves shared PGN and analysis records when deleting one account if another saved account still uses that game URL', async () => {
+    const sharedUrl = 'https://www.chess.com/game/live/shared-match';
+    const aliceOnlyUrl = 'https://www.chess.com/game/live/alice-only';
+    const aliceArchive = 'https://api.chess.com/pub/player/alice/games/2026/12';
+    const bobArchive = 'https://api.chess.com/pub/player/bob/games/2026/12';
+
+    const makeGame = (url: string, archiveUrl: string, playerUsername: string): ChessGameSummary => ({
+      id: url,
+      url,
+      archiveUrl,
+      endTime: 1796000000,
+      timeControl: '180',
+      timeClass: 'blitz',
+      rated: true,
+      playerColor: 'white',
+      playerUsername,
+      playerRating: 1500,
+      opponentUsername: 'other',
+      opponentRating: 1500,
+      whiteResult: 'win',
+      blackResult: 'resigned',
+      playerResultCode: 'win',
+      opponentResultCode: 'resigned',
+      outcome: 'win',
+      resultDetail: 'Won',
+    });
+
+    await saveCachedMonthAndPgns(
+      {
+        archiveUrl: aliceArchive,
+        username: 'alice',
+        yearMonth: '2026-12',
+        isFinished: true,
+        fetchedAt: 1000,
+        games: [makeGame(sharedUrl, aliceArchive, 'Alice'), makeGame(aliceOnlyUrl, aliceArchive, 'Alice')],
+      },
+      [
+        { url: sharedUrl, pgn: '1. e4 e5 *', archiveUrl: aliceArchive },
+        { url: aliceOnlyUrl, pgn: '1. d4 d5 *', archiveUrl: aliceArchive },
+      ],
+    );
+
+    await saveCachedMonthAndPgns(
+      {
+        archiveUrl: bobArchive,
+        username: 'bob',
+        yearMonth: '2026-12',
+        isFinished: true,
+        fetchedAt: 1000,
+        games: [makeGame(sharedUrl, bobArchive, 'Bob')],
+      },
+      [{ url: sharedUrl, pgn: '1. e4 e5 *', archiveUrl: bobArchive }],
+    );
+
+    await saveCachedAnalysis({
+      url: sharedUrl,
+      analysisVersion: ANALYSIS_VERSION,
+      depth: 12,
+      totalPlies: 2,
+      positions: {},
+      pliesMeta: {},
+      activeElapsedMs: 900,
+      isComplete: true,
+      updatedAt: 1000,
+    });
+    await saveCachedAnalysis({
+      url: aliceOnlyUrl,
+      analysisVersion: ANALYSIS_VERSION,
+      depth: 12,
+      totalPlies: 2,
+      positions: {},
+      pliesMeta: {},
+      activeElapsedMs: 800,
+      isComplete: true,
+      updatedAt: 1000,
+    });
+
+    // Deleting Alice must keep sharedUrl's PGN and analysis (still used by Bob), while removing aliceOnlyUrl
+    await clearPlayerCache('alice');
+
+    expect((await getCachedGamePgn(sharedUrl)).value).toBe('1. e4 e5 *');
+    expect((await getCachedAnalysis(sharedUrl)).value?.isComplete).toBe(true);
+    expect((await getCachedGamePgn(aliceOnlyUrl)).value).toBeNull();
+    expect((await getCachedAnalysis(aliceOnlyUrl)).value).toBeNull();
+    expect((await getAllCachedAnalyses()).value).toHaveLength(1);
+  });
 });

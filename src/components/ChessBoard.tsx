@@ -1,6 +1,8 @@
 import type { Square } from 'chess.js';
+import type { MoveClassification } from '../chess/classification';
 import { squareToCoords, type ReplayPly } from '../chess/replay';
 import { publicAssetUrl } from '../utils/assets';
+import { MoveBadge } from './MoveBadge';
 import { CBURNETT_PIECE_URLS } from './pieceAssets';
 
 interface ChessBoardProps {
@@ -8,6 +10,7 @@ interface ChessBoardProps {
   readonly flipped: boolean;
   readonly animatePieces: boolean;
   readonly bestMoveArrow?: { readonly from: Square; readonly to: Square } | null;
+  readonly moveBadge?: MoveClassification | null;
 }
 
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] as const;
@@ -18,6 +21,7 @@ export function ChessBoard({
   flipped,
   animatePieces,
   bestMoveArrow = null,
+  moveBadge = null,
 }: ChessBoardProps) {
   const displayFiles = flipped ? [...FILES].reverse() : FILES;
   const displayRanks = flipped ? [...RANKS].reverse() : RANKS;
@@ -100,6 +104,7 @@ export function ChessBoard({
         {ply.pieces.map((piece) => {
           const { col, row } = squareToCoords(piece.square, flipped);
           const code = `${piece.color}${piece.type.toUpperCase()}`;
+          const isMovedPiece = Boolean(moveBadge && ply.to && piece.square === ply.to);
           return (
             <div
               key={piece.id}
@@ -119,6 +124,13 @@ export function ChessBoard({
                 className="board-piece-img"
                 draggable={false}
               />
+              {isMovedPiece && moveBadge && (
+                <MoveBadge
+                  classification={moveBadge}
+                  size="board"
+                  animKey={`${ply.ply}-${moveBadge}`}
+                />
+              )}
             </div>
           );
         })}
