@@ -34,9 +34,9 @@ export function AdvantageBar({
   } else if (engineError) {
     detailText = 'Engine unavailable';
   } else if (depth > 0) {
-    detailText = isAnalyzing ? `Depth ${depth}/${targetDepth}` : `Depth ${depth}`;
+    detailText = isAnalyzing ? `D${depth}/${targetDepth}` : `D${depth}`;
   } else if (isAnalyzing) {
-    detailText = 'Analysing...';
+    detailText = 'Analysing…';
   }
 
   return (
@@ -45,25 +45,25 @@ export function AdvantageBar({
       role="status"
       aria-label={`Position evaluation from White's side: ${label}${detailText ? ` (${detailText})` : ''}`}
     >
-      <div className="advantage-bar-track">
+      <span
+        className={`advantage-score-chip ${whiteFavored ? 'favor-white' : 'favor-black'}`}
+      >
+        {label}
+      </span>
+
+      <div className="advantage-bar-track" aria-hidden="true">
         <div
           className="advantage-bar-white"
           style={{ width: `${whitePct}%` }}
         />
-        <div className="advantage-bar-midline" aria-hidden="true" />
-        <span
-          className={`advantage-bar-score ${whiteFavored ? 'on-white' : 'on-black'}`}
-        >
-          {label}
-        </span>
-        {detailText && (
-          <span
-            className={`advantage-bar-detail ${whiteFavored ? 'on-black' : 'on-white'}`}
-          >
-            {detailText}
-          </span>
-        )}
+        <div className="advantage-bar-midline" />
       </div>
+
+      {detailText && (
+        <span className="advantage-depth-chip" title="Engine search depth or game result">
+          {detailText}
+        </span>
+      )}
     </div>
   );
 }

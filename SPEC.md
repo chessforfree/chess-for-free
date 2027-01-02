@@ -18,31 +18,35 @@ Username field, "Fetch games" button. Handle: user not found, no games, offline,
 
 ### Home
 - All-time accuracy and games played.
+- Rating change card: Week (last 7 days) / Month (last 30 days) and Rapid / Blitz / Bullet / Daily selectors. Uses rated games only, never mixes time controls, compares against the last rated game before the period, and shows games played and W/L/D.
+- Rating progress chart beneath the rating change card for the same selected period and time control.
+- Background analysis progress bar with pause/resume.
 - Tappable cards: Brilliant, Best, Excellent (total move counts).
-- Tapping a card lists the games containing that move type. Tapping a game opens Analyse at the first such move.
+- Tapping a card lists the games containing that move type. Tapping a game opens Analyse directly at the first such move.
 - While analysis is incomplete, show "Based on X of Y analysed games".
 
-### Games
+### Games & Game Summary
 - Newest first. Filters: result, color, time control, date.
 - Each row: opponent, result, date, time control, accuracy, and three move counts:
   1. Brilliant (if zero, show Great instead)
   2. Best
   3. Blunder (if zero, show Excellent instead)
+- Tapping a game opens our own Game Summary page first (no ads): who won and how, both players, accuracy and move-type counts for both White and Black, user's rating and change, live analysis progress while running, a funny line from our knight mascot, and a big "Review game" button that opens the board.
 
-### Analyse (rows from top to bottom)
-1. Toolbar: flip board, sound, voice, show best move, show top 3 lines, depth.
-2. Commentary bubble with opening name and an Explain button.
-3. Advantage bar with the evaluation number.
-4. Board.
+### Analyse (rows from top to bottom, no outer page scroll)
+1. Toolbar: flip board, sound, voice, show/hide best move, show top 3 lines, depth.
+2. Commentary bubble with opening name, Explain button, and non-truncated text.
+3. Advantage bar with non-overlapping evaluation number and depth readout.
+4. Board (`>= 300px` wide at `360x670`) with legal-move dots and capture rings when a piece is touched/selected.
 5. Navigation: first, previous, play/pause, next, last, undo, back to game.
 
 - **Move badge:** appears on the top corner of the moved piece, with a different animation per type.
 - **Opening book:** bundled `lichess-org/chess-openings` dataset (`CC0-1.0`), loaded lazily on demand with no runtime external API calls, showing the opening name in Analyse.
-- **Best move:** arrow toggle.
+- **Best move:** arrow always shown for the side to move after each move (toolbar button toggles hiding it).
 - **Top 3 lines:** hidden until requested.
-- **What-if mode:** drag or tap any legal move. The engine replies with evaluation, badge, sound and commentary. Undo steps back through what-if moves; "back to game" returns to the real game.
-- **Explain:** for Brilliant, Great, Mistake, Blunder and Best. Build the reason from real engine and board facts: material sacrificed, piece left hanging, fork, pin, missed mate, mate threat, the better move and its line. If no clear reason is found, show the line and the evaluation change. Do not guess.
-- **Commentary:** funny, family friendly, written by us, at least 15 lines per move type, no immediate repeats. Voice uses the browser's free SpeechSynthesis.
+- **What-if mode:** drag or tap any legal move for both White and Black (engine never moves pieces automatically). Evaluation bar and best-move arrow update for each side to move; undo steps back one move at a time; "back to game" returns to the real game.
+- **Explain:** for Brilliant, Great, Mistake, Blunder and Best. Build the reason from real engine and board facts: material sacrificed, piece left hanging, fork, pin, missed mate, mate threat, the better move and its line (confirming tactical gains/losses via the engine line, and stating second-best margin for Great). If no clear reason is found, show the line and the evaluation change. Do not guess.
+- **Commentary:** short, genuinely funny, family-friendly jokes referencing what actually happened (piece, capture, check, castle, hanging piece, blunder), at least 20 lines per move type, no repeats within a game, and never truncated. Voice uses the browser's free SpeechSynthesis, waiting for `voiceschanged` on mobile.
 - **Sounds:** move, capture, castle, check, promotion, game end. Generate with Web Audio.
 - **Pieces:** an attractive original or openly licensed set (not Chess.com's), credited.
 

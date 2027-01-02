@@ -22,6 +22,7 @@ interface ChessBoardProps {
     readonly color: Color;
   } | null;
   readonly onSquareTap?: (square: Square) => void;
+  readonly onSelectForDrag?: (square: Square) => void;
   readonly onPieceDrop?: (from: Square, to: Square) => void;
   readonly onSelectPromotion?: (piece: PieceSymbol) => void;
   readonly onCancelPromotion?: () => void;
@@ -30,6 +31,7 @@ interface ChessBoardProps {
 const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] as const;
 const RANKS = ['8', '7', '6', '5', '4', '3', '2', '1'] as const;
 const PROMO_PIECES: readonly PieceSymbol[] = ['q', 'r', 'b', 'n'];
+const DRAG_THRESHOLD_PX = 12;
 
 function clientPointToSquare(
   clientX: number,
@@ -57,6 +59,7 @@ interface ActiveDragSession {
   readonly fromSquare: Square;
   readonly pieceId: string | null;
   readonly code: string | null;
+  readonly wasSelectedBeforePress: boolean;
   readonly startX: number;
   readonly startY: number;
   movedBeyondTap: boolean;
@@ -82,6 +85,7 @@ export function ChessBoard({
   legalTargets,
   pendingPromotion = null,
   onSquareTap,
+  onSelectForDrag,
   onPieceDrop,
   onSelectPromotion,
   onCancelPromotion,
@@ -137,6 +141,7 @@ export function ChessBoard({
 
     const piece = ply.pieces.find((p) => p.square === sq);
     const isMovableOwnPiece = Boolean(piece && piece.color === ply.turn);
+    const wasSelectedBeforePress = selectedSquare === sq;
 
     dragSessionRef.current = {
       pointerId: e.pointerId,
@@ -145,12 +150,15 @@ export function ChessBoard({
       code: isMovableOwnPiece
         ? `${piece!.color}${piece!.type.toUpperCase()}`
         : null,
+      wasSelectedBeforePress,
       startX: e.clientX,
       startY: e.clientY,
       movedBeyondTap: false,
     };
 
     if (isMovableOwnPiece) {
+      // Immediately show legal dots & capture rings as soon as user touches a piece
+      onSelectForDrag?.(sq);
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
       } catch {
@@ -167,7 +175,7 @@ export function ChessBoard({
     }
 
     const dist = Math.hypot(e.clientX - session.startX, e.clientY - session.startY);
-    if (!session.movedBeyondTap && dist < 7) {
+    if (!session.movedBeyondTap && dist < DRAG_THRESHOLD_PX) {
       return;
     }
     session.movedBeyondTap = true;
@@ -208,14 +216,21 @@ export function ChessBoard({
     const rect = boardEl.getBoundingClientRect();
     const dropSq = clientPointToSquare(e.clientX, e.clientY, rect, flipped);
 
-    if (session.movedBeyondTap) {
-      if (dropSq && dropSq !== session.fromSquare) {
-        onPieceDrop?.(session.fromSquare, dropSq);
+    // Dragging/dropping onto a DIFFERENT square attempts the move
+    if (session.pieceId && dropSq && dropSq !== session.fromSquare) {
+      onPieceDrop?.(session.fromSquare, dropSq);
+      return;
+    }
+
+    // Releasing back on the same square (even with slight Android thumb jitter) counts as a tap!
+    const tappedSq = dropSq ?? session.fromSquare;
+    if (session.pieceId && tappedSq === session.fromSquare) {
+      if (session.wasSelectedBeforePress) {
+        onSquareTap?.(tappedSq);
       }
       return;
     }
 
-    const tappedSq = dropSq ?? session.fromSquare;
     onSquareTap?.(tappedSq);
   };
 
@@ -237,6 +252,11 @@ export function ChessBoard({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={handlePointerCancel}
+      onContextMenu={(e) => {
+        if (interactive) {
+          e.preventDefault();
+        }
+      }}
     >
       <div className="chess-board-grid">
         {displayRanks.map((rank, rowIdx) =>
@@ -275,12 +295,6 @@ export function ChessBoard({
                   <span className="coord-file" aria-hidden="true">
                     {file}
                   </span>
-                )}
-                {legalTarget && !legalTarget.isCapture && (
-                  <span className="legal-target-dot" aria-hidden="true" />
-                )}
-                {legalTarget && legalTarget.isCapture && (
-                  <span className="legal-capture-ring" aria-hidden="true" />
                 )}
               </div>
             );
@@ -324,6 +338,31 @@ export function ChessBoard({
           );
         })}
       </div>
+
+      {/* Legal target dots and capture rings rendered ABOVE pieces so capture rings are always clear */}
+      {legalTargets && legalTargets.size > 0 && (
+        <div className="chess-board-legal-layer" aria-hidden="true">
+          {Array.from(legalTargets.values()).map((target) => {
+            const { col, row } = squareToCoords(target.to, flipped);
+            return (
+              <div
+                key={target.to}
+                data-legal-square={target.to}
+                className="board-legal-cell"
+                style={{
+                  transform: `translate3d(${col * 100}%, ${row * 100}%, 0)`,
+                }}
+              >
+                {target.isCapture ? (
+                  <span className="legal-capture-ring" />
+                ) : (
+                  <span className="legal-target-dot" />
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {dragVisual && (
         <div

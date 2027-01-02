@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ArrowRight, Pause, Play } from 'lucide-react';
 import {
   computeAllTimeEstimatedAccuracy,
@@ -6,7 +6,15 @@ import {
   type PlayerGameAnalysisSummary,
 } from '../chess/classification';
 import type { ChessGameSummary } from '../chess/games';
+import {
+  RATING_TIME_CLASSES,
+  computePeriodRatingStats,
+  pickDefaultRatingTimeClass,
+  type RatingPeriod,
+  type RatingTimeClass,
+} from '../chess/ratings';
 import { MoveBadge } from '../components/MoveBadge';
+import { RatingProgressChart } from '../components/RatingProgressChart';
 import type { AnalysisCoordinatorStatus } from '../services/analysisCoordinator';
 
 interface HomeScreenProps {
@@ -29,6 +37,13 @@ const HOME_CARDS: ReadonlyArray<{ readonly type: HomeCardType; readonly label: s
   { type: 'excellent', label: 'Excellent' },
 ];
 
+const TIME_CLASS_LABELS: Readonly<Record<RatingTimeClass, string>> = {
+  rapid: 'Rapid',
+  blitz: 'Blitz',
+  bullet: 'Bullet',
+  daily: 'Daily',
+};
+
 function formatDurationSeconds(ms: number): string {
   const sec = ms / 1000;
   return sec >= 10 ? `${sec.toFixed(1)}s` : `${sec.toFixed(2)}s`;
@@ -40,6 +55,12 @@ function formatShortDate(endTimeSec: number): string {
     day: 'numeric',
     year: 'numeric',
   });
+}
+
+function formatSignedDelta(delta: number | null): string {
+  if (delta === null) return '—';
+  if (delta > 0) return `+${delta}`;
+  return String(delta);
 }
 
 export function HomeScreen({
@@ -54,6 +75,27 @@ export function HomeScreen({
   onGoToStart,
 }: HomeScreenProps) {
   const [selectedMoveType, setSelectedMoveType] = useState<HomeCardType | null>(null);
+  const [ratingPeriod, setRatingPeriod] = useState<RatingPeriod>('week');
+  const [ratingTimeClass, setRatingTimeClass] = useState<RatingTimeClass>(() =>
+    pickDefaultRatingTimeClass(games),
+  );
+  const [userPickedTimeClass, setUserPickedTimeClass] = useState(false);
+
+  useEffect(() => {
+    if (!userPickedTimeClass && games.length > 0) {
+      setRatingTimeClass(pickDefaultRatingTimeClass(games));
+    }
+  }, [games, userPickedTimeClass]);
+
+  const ratingStats = useMemo(
+    () =>
+      computePeriodRatingStats({
+        games,
+        period: ratingPeriod,
+        timeClass: ratingTimeClass,
+      }),
+    [games, ratingPeriod, ratingTimeClass],
+  );
 
   const stats = useMemo(() => {
     const accuracies: number[] = [];
@@ -139,6 +181,15 @@ export function HomeScreen({
     queueLabel = 'Preparing next game…';
   }
 
+  const deltaClass =
+    ratingStats.ratingChange === null
+      ? 'delta-neutral'
+      : ratingStats.ratingChange > 0
+        ? 'delta-pos'
+        : ratingStats.ratingChange < 0
+          ? 'delta-neg'
+          : 'delta-neutral';
+
   return (
     <section className="home-screen" aria-label="Home summary">
       <div className="card home-summary-card">
@@ -171,6 +222,79 @@ export function HomeScreen({
             <strong className="home-stat-value">{totalGames}</strong>
           </div>
         </div>
+      </div>
+
+      {/* Rating Change & Progress Chart (Rated only, per time control) */}
+      <div className="card home-rating-card" aria-label="Rating change and progress">
+        <div className="rating-controls-row">
+          <div className="segmented-group" role="group" aria-label="Rating time period">
+            <button
+              type="button"
+              className={`seg-btn${ratingPeriod === 'week' ? ' active' : ''}`}
+              aria-pressed={ratingPeriod === 'week'}
+              onClick={() => setRatingPeriod('week')}
+            >
+              Week (7d)
+            </button>
+            <button
+              type="button"
+              className={`seg-btn${ratingPeriod === 'month' ? ' active' : ''}`}
+              aria-pressed={ratingPeriod === 'month'}
+              onClick={() => setRatingPeriod('month')}
+            >
+              Month (30d)
+            </button>
+          </div>
+
+          <div className="segmented-group" role="group" aria-label="Rating time control">
+            {RATING_TIME_CLASSES.map((tc) => (
+              <button
+                key={tc}
+                type="button"
+                className={`seg-btn${ratingTimeClass === tc ? ' active' : ''}`}
+                aria-pressed={ratingTimeClass === tc}
+                onClick={() => {
+                  setUserPickedTimeClass(true);
+                  setRatingTimeClass(tc);
+                }}
+              >
+                {TIME_CLASS_LABELS[tc]}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="rating-stats-grid">
+          <div className="home-stat-box">
+            <span className="home-stat-label">
+              {TIME_CLASS_LABELS[ratingTimeClass]} rating
+            </span>
+            <strong className="home-stat-value">
+              {ratingStats.latestRating ?? '—'}{' '}
+              <span className={`rating-delta-inline ${deltaClass}`}>
+                ({formatSignedDelta(ratingStats.ratingChange)})
+              </span>
+            </strong>
+          </div>
+          <div className="home-stat-box">
+            <span className="home-stat-label">
+              Rated {ratingPeriod === 'week' ? '7d' : '30d'} (W / L / D)
+            </span>
+            <strong className="home-stat-value rating-wld-value">
+              {ratingStats.gamesPlayed} · {ratingStats.wins}/{ratingStats.losses}/
+              {ratingStats.draws}
+            </strong>
+          </div>
+        </div>
+
+        {ratingStats.gamesPlayed > 0 && ratingStats.baselineRating === null && (
+          <p className="home-subnote">
+            No earlier rated {TIME_CLASS_LABELS[ratingTimeClass].toLowerCase()} game before this{' '}
+            {ratingPeriod === 'week' ? '7-day' : '30-day'} period to compare baseline.
+          </p>
+        )}
+
+        <RatingProgressChart stats={ratingStats} />
       </div>
 
       {totalGames > 0 && (

@@ -67,12 +67,12 @@ describe('What-if pure state, promotion, undo, and depth-12 lock', () => {
     );
   });
 
-  it('supports undo with Engine reply on/off and restores exact anchor position', () => {
+  it('allows moving both sides manually, undoes one move at a time, and restores exact anchor position', () => {
     const replay = parseGameReplay('1. e4 e5 2. Nf3 *');
     const anchor = replay.plies[2]!; // after 1... e5, White to move
     let branch = createWhatIfBranch(anchor, false, cpEval12(2, 30, 'g1f3'));
 
-    // User plays 2. Bc4, engine replies 2... Nc6
+    // User plays 2. Bc4 and then 2... Nc6
     branch = applyWhatIfMove({
       branch,
       from: 'f1',
@@ -85,23 +85,19 @@ describe('What-if pure state, promotion, undo, and depth-12 lock', () => {
       branch,
       from: 'b8',
       to: 'c6',
-      isEngineReply: true,
+      isEngineReply: false,
       openingsBook: null,
       replayIsStandardStart: true,
     })!;
     expect(branch.moves).toHaveLength(2);
 
-    // With engine reply ON, Undo pops engine reply + user move returning to anchor (null -> exit What-if)
-    const afterPairUndo = undoWhatIfStep(branch, true);
-    expect(afterPairUndo).toBeNull();
-
-    // With engine reply OFF (moving both sides manually), Undo steps back 1 ply at a time
-    const manualStepBack = undoWhatIfStep(branch, false);
+    // Undo steps back 1 ply at a time (Black 2... Nc6 undone -> back on White's 2. Bc4)
+    const manualStepBack = undoWhatIfStep(branch);
     expect(manualStepBack).not.toBeNull();
     expect(manualStepBack!.moves).toHaveLength(1);
     expect(getActiveWhatIfPly(manualStepBack!).fen).toBe(branch.moves[0]!.ply.fen);
 
-    const exitToAnchor = undoWhatIfStep(manualStepBack!, false);
+    const exitToAnchor = undoWhatIfStep(manualStepBack!);
     expect(exitToAnchor).toBeNull();
     expect(anchor.fen).toBe(
       new Chess('rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2').fen(),

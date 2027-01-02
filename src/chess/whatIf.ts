@@ -407,22 +407,14 @@ export function attachWhatIfDepth12Evals(
 }
 
 /**
- * Steps back in What-if mode.
- * When `engineReplyEnabled` is true and the last move is an automatic engine reply,
- * removes both the engine reply and the user move so the user is back on their turn.
+ * Steps back one move in What-if mode (user moves both White and Black manually).
  * Returns null when no What-if moves remain (exiting What-if mode back to anchorPly).
  */
-export function undoWhatIfStep(
-  branch: WhatIfBranch,
-  engineReplyEnabled: boolean,
-): WhatIfBranch | null {
+export function undoWhatIfStep(branch: WhatIfBranch): WhatIfBranch | null {
   if (branch.moves.length === 0) {
     return null;
   }
-  const top = branch.moves[branch.moves.length - 1]!;
-  const removeCount =
-    engineReplyEnabled && top.isEngineReply && branch.moves.length >= 2 ? 2 : 1;
-  const remaining = branch.moves.slice(0, branch.moves.length - removeCount);
+  const remaining = branch.moves.slice(0, branch.moves.length - 1);
   if (remaining.length === 0) {
     return null;
   }

@@ -73,6 +73,7 @@ import { BottomBar, type NavTab } from './components/BottomBar';
 import { Footer } from './components/Footer';
 import { Header } from './components/Header';
 import { AnalyseScreen } from './screens/AnalyseScreen';
+import { GameSummaryScreen } from './screens/GameSummaryScreen';
 import { GamesScreen } from './screens/GamesScreen';
 import { HomeScreen } from './screens/HomeScreen';
 import { PlaceholderScreen } from './screens/PlaceholderScreen';
@@ -156,6 +157,7 @@ export function App() {
     analyseSelectionReducer,
     INITIAL_ANALYSE_STATE,
   );
+  const [analyseView, setAnalyseView] = useState<'summary' | 'board'>('board');
   const [initialPlyRequest, setInitialPlyRequest] = useState<{
     readonly ply: number | null;
     readonly nonce: number;
@@ -308,6 +310,7 @@ export function App() {
 
   const isAnalyseActive =
     !showStartScreen && activeTab === 'analyse' && Boolean(analyseState.selectedGame);
+  const isBoardViewActive = isAnalyseActive && analyseView === 'board';
 
   // Keep coordinator context synced with Analyse state, visibility, and manual pause
   useEffect(() => {
@@ -660,9 +663,14 @@ export function App() {
   );
 
   const loadPgnForGame = useCallback(
-    async (game: ChessGameSummary, targetPly: number | null = null) => {
+    async (
+      game: ChessGameSummary,
+      targetPly: number | null = null,
+      openSummary = false,
+    ) => {
       setShowStartScreen(false);
       setActiveTab('analyse');
+      setAnalyseView(openSummary ? 'summary' : 'board');
       setInitialPlyRequest((prev) => ({
         ply: targetPly,
         nonce: prev.nonce + 1,
@@ -841,7 +849,7 @@ export function App() {
                 void loadPlayerAndGames(activeUsername);
               }
             }}
-            onOpenGame={(game) => void loadPgnForGame(game, 0)}
+            onOpenGame={(game) => void loadPgnForGame(game, 0, true)}
             onGoToStart={() => {
               setErrorMessage(null);
               setShowStartScreen(true);
@@ -849,6 +857,29 @@ export function App() {
           />
         );
       case 'analyse':
+        if (analyseState.selectedGame && analyseView === 'summary') {
+          return (
+            <GameSummaryScreen
+              game={analyseState.selectedGame}
+              allGames={games}
+              cachedRecord={analysesByUrl.get(analyseState.selectedGame.url) ?? null}
+              queueStatus={queueStatus}
+              isLoadingPgn={analyseState.isLoadingPgn}
+              pgnError={analyseState.pgnError}
+              onReviewGame={() => setAnalyseView('board')}
+              onBackToGames={() => setActiveTab('games')}
+              onRetryLoadPgn={() => {
+                if (analyseState.selectedGame) {
+                  void loadPgnForGame(
+                    analyseState.selectedGame,
+                    initialPlyRequest.ply,
+                    true,
+                  );
+                }
+              }}
+            />
+          );
+        }
         return (
           <AnalyseScreen
             game={analyseState.selectedGame}
@@ -857,7 +888,7 @@ export function App() {
             pgnError={analyseState.pgnError}
             soundEnabled={soundEnabled}
             voiceEnabled={voiceEnabled}
-            isActiveScreen={activeTab === 'analyse' && !showStartScreen}
+            isActiveScreen={isBoardViewActive}
             coordinator={coordinatorRef.current!}
             queueStatus={queueStatus}
             gameSummary={
@@ -876,9 +907,12 @@ export function App() {
             onToggleVoice={handleToggleVoice}
             onRetryLoadPgn={() => {
               if (analyseState.selectedGame) {
-                void loadPgnForGame(analyseState.selectedGame, initialPlyRequest.ply);
+                void loadPgnForGame(analyseState.selectedGame, initialPlyRequest.ply, false);
               }
             }}
+            onOpenSummary={
+              analyseState.selectedGame ? () => setAnalyseView('summary') : undefined
+            }
             onGoToGames={() => setActiveTab('games')}
           />
         );
@@ -891,7 +925,7 @@ export function App() {
             summariesByUrl={summariesByUrl}
             queueStatus={queueStatus}
             onToggleQueuePause={handleToggleQueuePause}
-            onOpenGameAtPly={(game, ply) => void loadPgnForGame(game, ply)}
+            onOpenGameAtPly={(game, ply) => void loadPgnForGame(game, ply, false)}
             onGoToGames={() => setActiveTab('games')}
             onGoToStart={() => {
               setErrorMessage(null);
@@ -925,7 +959,7 @@ export function App() {
   };
 
   return (
-    <div className={`app-shell${isAnalyseActive ? ' app-shell-analyse' : ''}`}>
+    <div className={`app-shell${isBoardViewActive ? ' app-shell-analyse' : ''}`}>
       <Header
         activeUsername={activeUsername}
         profile={profile}
@@ -952,7 +986,7 @@ export function App() {
 
       <main className="app-main">
         {renderMainContent()}
-        {!isAnalyseActive && <Footer />}
+        {!isBoardViewActive && <Footer />}
       </main>
 
       <BottomBar

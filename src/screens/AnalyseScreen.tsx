@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   ArrowUpRight,
   AudioLines,
-  Bot,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -28,7 +28,10 @@ import {
   type PlayerGameAnalysisSummary,
   type StoredPositionEval,
 } from '../chess/classification';
-import { pickCommentaryLine } from '../chess/commentary';
+import {
+  extractMoveCommentaryFacts,
+  pickCommentaryLine,
+} from '../chess/commentary';
 import { explainMove, isExplainableClassification } from '../chess/explain';
 import type { ChessGameSummary } from '../chess/games';
 import {
@@ -92,6 +95,7 @@ interface AnalyseScreenProps {
   readonly onToggleSound: () => void;
   readonly onToggleVoice: () => void;
   readonly onRetryLoadPgn: () => void;
+  readonly onOpenSummary?: () => void;
   readonly onGoToGames: () => void;
 }
 
@@ -117,6 +121,7 @@ export function AnalyseScreen({
   onToggleSound,
   onToggleVoice,
   onRetryLoadPgn,
+  onOpenSummary,
   onGoToGames,
 }: AnalyseScreenProps) {
   const [currentPly, setCurrentPly] = useState(0);
@@ -125,18 +130,16 @@ export function AnalyseScreen({
   const [isPlaying, setIsPlaying] = useState(false);
   const [animatePieces, setAnimatePieces] = useState(false);
 
-  // Phase 3 controls: hidden until requested
-  const [showBestMoveArrow, setShowBestMoveArrow] = useState(false);
+  // Best-move arrow is always shown after every move by default; toolbar toggles hiding it
+  const [showBestMoveArrow, setShowBestMoveArrow] = useState(true);
   const [showTopLines, setShowTopLines] = useState(false);
+  const [showMoveList, setShowMoveList] = useState(false);
   const [targetDepth, setTargetDepth] = useState<number>(DEFAULT_DEPTH);
 
-  // Phase 5: What-if, Engine reply toggle, Explain drawer, Commentary & Voice
+  // Phase 5: Manual What-if (no automatic engine replies), Explain drawer, Commentary & Voice
   const [whatIfBranch, setWhatIfBranch] = useState<WhatIfBranch | null>(null);
   const whatIfBranchRef = useRef<WhatIfBranch | null>(null);
   const whatIfEpochRef = useRef(0);
-  const [engineReplyEnabled, setEngineReplyEnabled] = useState(true);
-  const engineReplyEnabledRef = useRef(true);
-  engineReplyEnabledRef.current = engineReplyEnabled;
 
   const [selectedSquare, setSelectedSquare] = useState<Square | null>(null);
   const [pendingPromotion, setPendingPromotion] = useState<{
@@ -159,15 +162,14 @@ export function AnalyseScreen({
 
   const analysisCacheRef = useRef<Map<string, EngineAnalysis>>(new Map());
   const liveDepth12ByFenRef = useRef<Map<string, StoredPositionEval>>(new Map());
-  const commentaryHistoryRef = useRef<Map<MoveClassification, number>>(new Map());
+  const usedLinesInGameRef = useRef<Set<string>>(new Set());
   const commentaryCacheRef = useRef<Map<string, string>>(new Map());
   const lastSpokenKeyRef = useRef<string | null>(null);
   const voiceControllerRef = useRef<SpeechVoiceController | null>(null);
-  const moveListRef = useRef<HTMLDivElement | null>(null);
 
   const replay = useMemo(() => parseGameReplay(pgn ?? ''), [pgn]);
 
-  // Initialize free SpeechSynthesis voice controller and listen for late Android voiceschanged
+  // Initialize free SpeechSynthesis voice controller (waits for voiceschanged on Android)
   useEffect(() => {
     const controller = new SpeechVoiceController({
       onAvailabilityChange: (next) => {
@@ -210,7 +212,7 @@ export function AnalyseScreen({
     };
   }, [game, isLoadingPgn, replay.initialFen, replay.totalPlies, openingsBook]);
 
-  // Track tab visibility and stop live engine + speech immediately when tab is hidden
+  // Stop live engine + speech immediately when tab is hidden
   useEffect(() => {
     const handleVisibilityChange = () => {
       const hidden = document.hidden;
@@ -226,7 +228,7 @@ export function AnalyseScreen({
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
   }, [coordinator]);
 
-  // Stop live position search & speech immediately when leaving Analyse screen
+  // Stop live search & speech when leaving board screen
   useEffect(() => {
     if (!isActiveScreen) {
       setIsPlaying(false);
@@ -247,7 +249,7 @@ export function AnalyseScreen({
     }
   }, [voiceEnabled, isPlaying]);
 
-  // Reset ply, What-if branch, Explain, and engine cache when game changes
+  // Reset ply, What-if branch, commentary history, Explain, and engine cache when game changes
   useEffect(() => {
     const startPly = clampPly(initialPly ?? 0, replay.totalPlies);
     currentPlyRef.current = startPly;
@@ -261,6 +263,9 @@ export function AnalyseScreen({
     setSelectedSquare(null);
     setPendingPromotion(null);
     setExplainOpen(false);
+    setShowMoveList(false);
+    usedLinesInGameRef.current = new Set();
+    commentaryCacheRef.current = new Map();
     lastSpokenKeyRef.current = null;
     voiceControllerRef.current?.cancel();
     dispatchEngine({ type: 'CLEAR' });
@@ -269,7 +274,7 @@ export function AnalyseScreen({
     coordinator.clearLivePosition(true);
   }, [game?.id, game?.playerColor, initialPly, initialPlyNonce, replay.totalPlies, coordinator]);
 
-  // Trigger Priority 1 live Stockfish analysis for the real game position (only when not in What-if mode)
+  // Priority 1 live Stockfish analysis for real game positions (produces best-move arrow + eval bar)
   useEffect(() => {
     if (
       whatIfBranch !== null ||
@@ -369,7 +374,7 @@ export function AnalyseScreen({
     coordinator,
   ]);
 
-  // Run Priority 1 evaluation & optional auto-reply for What-if positions
+  // Priority 1 evaluation for manual What-if moves (locks badge at depth 12, never moves a piece)
   const runWhatIfLiveEvaluation = useCallback(
     (params: {
       readonly branch: WhatIfBranch;
@@ -377,18 +382,10 @@ export function AnalyseScreen({
       readonly beforeFen: string;
       readonly beforePositionCommand: string;
       readonly evalBefore12: StoredPositionEval | null;
-      readonly triggerEngineReply: boolean;
       readonly epoch: number;
     }) => {
       if (!game) return;
-      const {
-        branch,
-        moveIndex,
-        beforeFen,
-        beforePositionCommand,
-        triggerEngineReply,
-        epoch,
-      } = params;
+      const { branch, moveIndex, beforeFen, beforePositionCommand, epoch } = params;
 
       const step = branch.moves[moveIndex];
       if (!step) return;
@@ -427,7 +424,6 @@ export function AnalyseScreen({
         const searchDepth = Math.max(SAVED_LABEL_DEPTH, targetDepth);
         let d12Captured: StoredPositionEval | null =
           liveDepth12ByFenRef.current.get(targetPly.fen) ?? null;
-        let repliedOnce = false;
 
         const handleSnapshot = (snapshot: EngineAnalysis, isFinal: boolean) => {
           if (epoch !== whatIfEpochRef.current) return;
@@ -457,52 +453,6 @@ export function AnalyseScreen({
             });
             whatIfBranchRef.current = updated;
             setWhatIfBranch(updated);
-
-            if (
-              triggerEngineReply &&
-              engineReplyEnabledRef.current &&
-              !repliedOnce &&
-              d12Captured.bestMoveUci &&
-              d12Captured.bestMoveUci.length >= 4
-            ) {
-              repliedOnce = true;
-              const bestUci = d12Captured.bestMoveUci;
-              const repFrom = bestUci.slice(0, 2) as Square;
-              const repTo = bestUci.slice(2, 4) as Square;
-              const repPromo =
-                bestUci.length >= 5 ? (bestUci[4] as PieceSymbol) : undefined;
-
-              const replyBranch = applyWhatIfMove({
-                branch: updated,
-                from: repFrom,
-                to: repTo,
-                promotion: repPromo,
-                isEngineReply: true,
-                openingsBook,
-                replayIsStandardStart: replay.initialFen === null,
-                evalBefore12: d12Captured,
-              });
-
-              if (replyBranch) {
-                whatIfEpochRef.current += 1;
-                const replyEpoch = whatIfEpochRef.current;
-                whatIfBranchRef.current = replyBranch;
-                setAnimatePieces(true);
-                setWhatIfBranch(replyBranch);
-                const replyPlyObj = getActiveWhatIfPly(replyBranch);
-                playChessSound(replyPlyObj.soundEffect, soundEnabled);
-
-                runWhatIfLiveEvaluation({
-                  branch: replyBranch,
-                  moveIndex: replyBranch.moves.length - 1,
-                  beforeFen: targetPly.fen,
-                  beforePositionCommand: afterCommand,
-                  evalBefore12: d12Captured,
-                  triggerEngineReply: false,
-                  epoch: replyEpoch,
-                });
-              }
-            }
           }
         };
 
@@ -528,14 +478,13 @@ export function AnalyseScreen({
         return;
       }
 
-      // Measure baseline position at exact depth 12 first so What-if badges compare same depth
       dispatchEngine({ type: 'SEARCH_START' });
-      const chessBefore = new ChessSafeCheck(beforeFen);
+      const turnBefore: Color = beforeFen.split(' ')[1] === 'b' ? 'b' : 'w';
       coordinator.requestLivePosition({
         gameUrl: game.url,
         positionCommand: beforePositionCommand,
         fen: beforeFen,
-        turn: chessBefore.turn,
+        turn: turnBefore,
         depth: SAVED_LABEL_DEPTH,
         movetimeMs: MAX_MOVETIME_MS,
         multipv: 3,
@@ -555,10 +504,10 @@ export function AnalyseScreen({
         },
       });
     },
-    [coordinator, game, openingsBook, replay, soundEnabled, targetDepth],
+    [coordinator, game, replay, targetDepth],
   );
 
-  // Refresh live Advantage Bar & Top 3 after Undo inside What-if without triggering auto-reply
+  // Refresh live Advantage Bar & best-move arrow after Undo inside What-if
   const refreshWhatIfDisplayAfterUndo = useCallback(
     (branch: WhatIfBranch, epoch: number) => {
       if (!game) return;
@@ -633,6 +582,7 @@ export function AnalyseScreen({
       setSelectedSquare(null);
       setPendingPromotion(null);
       setExplainOpen(false);
+      setShowMoveList(false);
 
       setAnimatePieces(Math.abs(delta) === 1);
       setCurrentPly(next);
@@ -668,7 +618,7 @@ export function AnalyseScreen({
     setPendingPromotion(null);
     setExplainOpen(false);
 
-    const nextBranch = undoWhatIfStep(branch, engineReplyEnabled);
+    const nextBranch = undoWhatIfStep(branch);
     if (!nextBranch) {
       exitWhatIfToRealPly(branch.anchorPly, false);
       return;
@@ -678,11 +628,11 @@ export function AnalyseScreen({
     setAnimatePieces(false);
     setWhatIfBranch(nextBranch);
     refreshWhatIfDisplayAfterUndo(nextBranch, myEpoch);
-  }, [engineReplyEnabled, exitWhatIfToRealPly, refreshWhatIfDisplayAfterUndo]);
+  }, [exitWhatIfToRealPly, refreshWhatIfDisplayAfterUndo]);
 
   const commitWhatIfMove = useCallback(
     (from: Square, to: Square, promotion?: PieceSymbol) => {
-      if (!game || isLoadingPgn || pgnError || replay.totalPlies === 0 && !replay.plies[0]) {
+      if (!game || isLoadingPgn || pgnError || (replay.totalPlies === 0 && !replay.plies[0])) {
         return;
       }
       unlockAudioOnUserTap();
@@ -690,6 +640,7 @@ export function AnalyseScreen({
       setSelectedSquare(null);
       setPendingPromotion(null);
       setExplainOpen(false);
+      setShowMoveList(false);
 
       let activeBranch = whatIfBranchRef.current;
       let beforePositionCommand: string;
@@ -759,7 +710,6 @@ export function AnalyseScreen({
         beforeFen: beforePlyObj.fen,
         beforePositionCommand,
         evalBefore12,
-        triggerEngineReply: engineReplyEnabledRef.current,
         epoch: myEpoch,
       });
     },
@@ -824,9 +774,11 @@ export function AnalyseScreen({
         setPendingPromotion(null);
         return;
       }
-      if (e.key === 'Escape' && explainOpen) {
+      if (e.key === 'Escape' && (explainOpen || showTopLines || showMoveList)) {
         e.preventDefault();
         setExplainOpen(false);
+        setShowTopLines(false);
+        setShowMoveList(false);
         return;
       }
       if (e.key === 'ArrowLeft') {
@@ -868,6 +820,8 @@ export function AnalyseScreen({
     isActiveScreen,
     pendingPromotion,
     explainOpen,
+    showTopLines,
+    showMoveList,
     handleUndoWhatIf,
     stepToPly,
   ]);
@@ -889,6 +843,20 @@ export function AnalyseScreen({
     ? activeWhatIfMove!.classification
     : classifiedRealPly?.classification ?? null;
 
+  const prevPlyForFacts = useMemo(() => {
+    if (!game) return null;
+    if (isWhatIf && whatIfBranch && whatIfBranch.moves.length > 0) {
+      const idx = whatIfBranch.moves.length - 1;
+      return idx === 0
+        ? whatIfBranch.anchorReplayPly
+        : whatIfBranch.moves[idx - 1]!.ply;
+    }
+    if (activePly.ply > 0) {
+      return replay.plies[activePly.ply - 1] ?? null;
+    }
+    return null;
+  }, [game, isWhatIf, whatIfBranch, activePly.ply, replay.plies]);
+
   const openingInfo = useMemo(() => {
     if (!game || !openingsBook || replay.totalPlies === 0 || isWhatIf) {
       return null;
@@ -903,7 +871,7 @@ export function AnalyseScreen({
     return getLegalMoveTargets(activePly.fen, selectedSquare);
   }, [game, selectedSquare, isLoadingPgn, pgnError, activePly.fen, activePly.isGameOver]);
 
-  // Build funny non-repeating commentary line cached per move visit + classification
+  // Build fact-aware non-repeating commentary within the game (20+ lines per move type)
   const commentaryKey = useMemo(() => {
     if (!moveBadge || !game) return null;
     if (isWhatIf && whatIfBranch) {
@@ -916,10 +884,42 @@ export function AnalyseScreen({
     if (!moveBadge || !commentaryKey) return null;
     const cached = commentaryCacheRef.current.get(commentaryKey);
     if (cached) return cached;
-    const picked = pickCommentaryLine(moveBadge, commentaryHistoryRef.current);
+
+    const facts = prevPlyForFacts
+      ? extractMoveCommentaryFacts({
+          beforeFen: prevPlyForFacts.fen,
+          afterFen: activePly.fen,
+          from: activePly.from,
+          to: activePly.to,
+          mover: activePly.color ?? 'w',
+          classification: moveBadge,
+          isCheck: activePly.isCheck,
+          isCheckmate: activePly.isCheckmate,
+          isCastle: activePly.isCastle,
+          isEnPassant: activePly.isEnPassant,
+          promotion: activePly.promotion,
+          isCapture: activePly.isCapture,
+        })
+      : undefined;
+
+    const picked = pickCommentaryLine(moveBadge, usedLinesInGameRef.current, facts);
     commentaryCacheRef.current.set(commentaryKey, picked);
     return picked;
-  }, [moveBadge, commentaryKey]);
+  }, [
+    moveBadge,
+    commentaryKey,
+    prevPlyForFacts,
+    activePly.fen,
+    activePly.from,
+    activePly.to,
+    activePly.color,
+    activePly.isCheck,
+    activePly.isCheckmate,
+    activePly.isCastle,
+    activePly.isEnPassant,
+    activePly.promotion,
+    activePly.isCapture,
+  ]);
 
   const commentaryMainText = useMemo(() => {
     if (activePly.terminalReason) {
@@ -928,7 +928,7 @@ export function AnalyseScreen({
         : activePly.terminalReason;
     }
     if (!activePly.san) {
-      return 'Start position — tap or drag a piece to try a What-if move.';
+      return 'Tap or drag any piece to try What-if moves for both sides.';
     }
     const movePrefix = `${Math.ceil(activePly.ply / 2)}${activePly.ply % 2 === 1 ? '.' : '...'} ${activePly.san}`;
     if (commentaryQuip) {
@@ -1003,7 +1003,6 @@ export function AnalyseScreen({
       });
     }
 
-    // Requirement #3: Real game moves ALWAYS use saved depth-12 evaluations so Explain agrees with badge
     const plyNum = activePly.ply;
     const prevRealPly = replay.plies[plyNum - 1];
     if (!prevRealPly) return null;
@@ -1036,7 +1035,7 @@ export function AnalyseScreen({
     return (
       <section className="card placeholder-card">
         <h1>Analyse</h1>
-        <p>Select any game from your Games list to replay moves on the board.</p>
+        <p>Select any game from your Games list to inspect its summary and review moves.</p>
         <button type="button" className="btn btn-primary" onClick={onGoToGames}>
           Choose a game
         </button>
@@ -1086,7 +1085,6 @@ export function AnalyseScreen({
     });
   };
 
-  // Build move pairs for compact move list
   const movePairs: Array<{
     readonly moveNumber: number;
     readonly whitePly?: (typeof replay.plies)[number];
@@ -1148,7 +1146,7 @@ export function AnalyseScreen({
   return (
     <section className="analyse-screen">
       <div className="analyse-primary">
-        {/* 1. Single-row icon toolbar (6 icons >= 44px + ply counter) */}
+        {/* 1. Single-row icon toolbar (6 icons >= 44px + clear move/what-if counter) */}
         <div className="card analyse-toolbar" role="toolbar" aria-label="Board tools">
           <div className="analyse-toolbar-icons">
             <button
@@ -1206,8 +1204,8 @@ export function AnalyseScreen({
                 setShowBestMoveArrow((prev) => !prev);
               }}
               aria-pressed={showBestMoveArrow}
-              aria-label="Toggle best move arrow"
-              title="Show best move arrow"
+              aria-label={showBestMoveArrow ? 'Hide best move arrow' : 'Show best move arrow'}
+              title="Show or hide best move arrow"
             >
               <ArrowUpRight size={17} />
             </button>
@@ -1218,6 +1216,7 @@ export function AnalyseScreen({
               onClick={() => {
                 unlockAudioOnUserTap();
                 setShowTopLines((prev) => !prev);
+                setShowMoveList(false);
               }}
               aria-pressed={showTopLines}
               aria-label="Toggle top 3 lines"
@@ -1237,80 +1236,73 @@ export function AnalyseScreen({
             </button>
           </div>
 
-          <span className="analyse-ply-counter">
+          <button
+            type="button"
+            className="analyse-ply-counter-btn"
+            onClick={() => {
+              if (!isWhatIf) {
+                setShowMoveList((prev) => !prev);
+                setShowTopLines(false);
+              }
+            }}
+            title={
+              isWhatIf
+                ? `${whatIfBranch!.moves.length} what-if move(s) from move ${whatIfBranch!.anchorPly}`
+                : 'Tap to toggle move list'
+            }
+          >
             {isWhatIf
-              ? `+${whatIfBranch!.moves.length}`
+              ? `WI +${whatIfBranch!.moves.length}`
               : `${activePly.ply}/${replay.totalPlies}`}
-          </span>
+          </button>
         </div>
 
-        {/* 2. Commentary Bubble with opening name and Explain button */}
+        {/* 2. Full Non-Truncated Commentary Bubble + Opening + Explain */}
         <div className="card commentary-slot" aria-label="Move commentary">
-          <div className="commentary-badge-pill">
+          <div className="commentary-top-row">
             {moveBadge && <MoveBadge classification={moveBadge} size="inline" />}
-            <span className="commentary-slot-text" title={commentaryMainText}>
-              {commentaryMainText}
-            </span>
+            <span className="commentary-slot-text">{commentaryMainText}</span>
           </div>
 
-          <div className="commentary-right">
-            {isWhatIf && <span className="whatif-pill">What-if</span>}
-            {!isWhatIf && openingInfo && (
-              <span
-                className="opening-name-pill"
-                title={`${openingInfo.eco}: ${openingInfo.name}`}
-              >
-                {openingInfo.eco} {openingInfo.name}
-              </span>
-            )}
-            {showGameClassifyProgress && (
-              <span className="analyse-ply-counter">
-                D12 {queueStatus.currentDonePositions}/{queueStatus.currentTotalPositions}
-              </span>
-            )}
-            {canExplain && (
-              <button
-                type="button"
-                className={`btn btn-secondary explain-btn${explainOpen ? ' active-toggle' : ''}`}
-                onClick={() => setExplainOpen((prev) => !prev)}
-                aria-expanded={explainOpen}
-              >
-                <Lightbulb size={13} />
-                <span>Explain</span>
-              </button>
-            )}
-          </div>
+          {(isWhatIf || openingInfo || showGameClassifyProgress || canExplain) && (
+            <div className="commentary-meta-bar">
+              {isWhatIf && (
+                <span className="whatif-pill">
+                  What-if · +{whatIfBranch!.moves.length} move
+                  {whatIfBranch!.moves.length === 1 ? '' : 's'}
+                </span>
+              )}
+              {!isWhatIf && openingInfo && (
+                <span
+                  className="opening-name-pill"
+                  title={`${openingInfo.eco}: ${openingInfo.name}`}
+                >
+                  {openingInfo.eco} {openingInfo.name}
+                </span>
+              )}
+              {showGameClassifyProgress && (
+                <span className="analyse-ply-counter">
+                  D12 {queueStatus.currentDonePositions}/{queueStatus.currentTotalPositions}
+                </span>
+              )}
+              {canExplain && (
+                <button
+                  type="button"
+                  className={`btn btn-secondary explain-btn${explainOpen ? ' active-toggle' : ''}`}
+                  onClick={() => setExplainOpen((prev) => !prev)}
+                  aria-expanded={explainOpen}
+                >
+                  <Lightbulb size={13} />
+                  <span>Explain</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {voiceEnabled && voiceAvailability === 'unavailable' && (
           <div className="banner banner-info compact-banner" role="status">
             <span>Voice not available on this device — showing text commentary only.</span>
-          </div>
-        )}
-
-        {explainOpen && activeExplanation && (
-          <div className="card explain-drawer" role="region" aria-label="Move explanation">
-            <div className="explain-header">
-              <strong>{activeExplanation.headline}</strong>
-              <button
-                type="button"
-                className="btn btn-secondary explain-close-btn"
-                aria-label="Close explanation"
-                onClick={() => setExplainOpen(false)}
-              >
-                <X size={14} />
-              </button>
-            </div>
-            <ul className="explain-list">
-              {activeExplanation.details.map((item, idx) => (
-                <li key={idx}>{item}</li>
-              ))}
-            </ul>
-            {activeExplanation.evalChange && (
-              <p className="explain-eval-meta">
-                Eval (D12): {activeExplanation.evalChange}
-              </p>
-            )}
           </div>
         )}
 
@@ -1347,7 +1339,7 @@ export function AnalyseScreen({
           </div>
         )}
 
-        {/* 3. Advantage Bar */}
+        {/* 3. Non-Overlapping Advantage Bar */}
         <AdvantageBar
           score={topLine?.score ?? null}
           terminalOutcome={activePly.terminalOutcome}
@@ -1358,25 +1350,23 @@ export function AnalyseScreen({
           engineError={engineState.engineError}
         />
 
-        {/* 4. Board Stage (flexes to fill leftover space; >= 300px wide on 360x670) */}
+        {/* 4. Board Stage + In-Place Overlays (zero outer page scroll) */}
         <div className="board-panel">
           <div className="board-player-bar">
             <span className={`color-pip ${topPlayer.color.toLowerCase()}`} />
             <strong className="board-player-name">{topPlayer.name}</strong>
             <span className="game-rating">({topPlayer.rating})</span>
-            <button
-              type="button"
-              className={`engine-reply-toggle${engineReplyEnabled ? ' active' : ''}`}
-              aria-pressed={engineReplyEnabled}
-              onClick={() => {
-                unlockAudioOnUserTap();
-                setEngineReplyEnabled((prev) => !prev);
-              }}
-              title="Toggle automatic engine reply in What-if mode"
-            >
-              <Bot size={12} />
-              <span>Engine reply: {engineReplyEnabled ? 'On' : 'Off'}</span>
-            </button>
+            {onOpenSummary && (
+              <button
+                type="button"
+                className="summary-back-pill"
+                onClick={onOpenSummary}
+                title="Back to Match Summary"
+              >
+                <ArrowLeft size={12} />
+                <span>Summary</span>
+              </button>
+            )}
           </div>
 
           <div className="board-stage">
@@ -1390,6 +1380,11 @@ export function AnalyseScreen({
               selectedSquare={selectedSquare}
               legalTargets={legalTargets}
               pendingPromotion={pendingPromotion}
+              onSelectForDrag={(sq) => {
+                if (!isLoadingPgn && !pgnError && !activePly.isGameOver) {
+                  setSelectedSquare(sq);
+                }
+              }}
               onSquareTap={handleSquareTap}
               onPieceDrop={attemptBoardMove}
               onSelectPromotion={(piece) => {
@@ -1405,9 +1400,121 @@ export function AnalyseScreen({
             <strong className="board-player-name">{bottomPlayer.name}</strong>
             <span className="game-rating">({bottomPlayer.rating})</span>
             <span className="board-result-pill">
-              {isWhatIf ? 'What-if branch' : game.resultDetail}
+              {isWhatIf ? 'Both sides manual' : game.resultDetail}
             </span>
           </div>
+
+          {/* Floating in-place drawers so the main Analyse screen has zero page scroll */}
+          {explainOpen && activeExplanation && (
+            <div className="card analyse-float-drawer" role="region" aria-label="Move explanation">
+              <div className="explain-header">
+                <strong>{activeExplanation.headline}</strong>
+                <button
+                  type="button"
+                  className="btn btn-secondary explain-close-btn"
+                  aria-label="Close explanation"
+                  onClick={() => setExplainOpen(false)}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+              <ul className="explain-list">
+                {activeExplanation.details.map((item, idx) => (
+                  <li key={idx}>{item}</li>
+                ))}
+              </ul>
+              {activeExplanation.evalChange && (
+                <p className="explain-eval-meta">
+                  Eval (D12): {activeExplanation.evalChange}
+                </p>
+              )}
+            </div>
+          )}
+
+          {showTopLines && (
+            <div className="card analyse-float-drawer" aria-label="Top 3 engine lines">
+              <div className="explain-header">
+                <strong>
+                  Top 3 lines{' '}
+                  {visibleAnalysis?.depth ? `(D${visibleAnalysis.depth})` : ''}
+                </strong>
+                <button
+                  type="button"
+                  className="btn btn-secondary explain-close-btn"
+                  aria-label="Close top lines"
+                  onClick={() => setShowTopLines(false)}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+
+              {activePly.isGameOver ? (
+                <p className="top-lines-empty">
+                  Game finished ({activePly.terminalReason ?? 'Over'}).
+                </p>
+              ) : engineState.engineError ? (
+                <p className="top-lines-empty">{engineState.engineError}</p>
+              ) : !visibleAnalysis || visibleAnalysis.lines.length === 0 ? (
+                <p className="top-lines-empty">
+                  {isPlaying
+                    ? 'Pause autoplay to inspect engine lines.'
+                    : 'Calculating engine lines...'}
+                </p>
+              ) : (
+                <ul className="top-lines-list">
+                  {visibleAnalysis.lines.slice(0, 3).map((line) => (
+                    <li key={line.multipv} className="top-line-row">
+                      <span className="top-line-eval">
+                        {formatWhiteEvalLabel(line.score, null)}
+                      </span>
+                      <span className="top-line-pv">{line.sanMoves.join(' ')}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {showMoveList && movePairs.length > 0 && (
+            <div className="card analyse-float-drawer" aria-label="Move list">
+              <div className="explain-header">
+                <strong>Game moves</strong>
+                <button
+                  type="button"
+                  className="btn btn-secondary explain-close-btn"
+                  aria-label="Close move list"
+                  onClick={() => setShowMoveList(false)}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+              <div className="move-list-inline-wrap">
+                {movePairs.map((pair) => (
+                  <div key={pair.moveNumber} className="move-pair">
+                    <span className="move-num">{pair.moveNumber}.</span>
+                    {pair.whitePly && (
+                      <button
+                        type="button"
+                        className={`move-chip${!isWhatIf && currentPly === pair.whitePly.ply ? ' active' : ''}`}
+                        onClick={() => stepToPly(pair.whitePly!.ply)}
+                      >
+                        {pair.whitePly.san}
+                      </button>
+                    )}
+                    {pair.blackPly && (
+                      <button
+                        type="button"
+                        className={`move-chip${!isWhatIf && currentPly === pair.blackPly.ply ? ' active' : ''}`}
+                        onClick={() => stepToPly(pair.blackPly!.ply)}
+                      >
+                        {pair.blackPly.san}
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* 5. Navigation Controls (First, Prev, Play/Pause, Next, Last, Undo, Back to game) */}
@@ -1505,80 +1612,6 @@ export function AnalyseScreen({
           </button>
         </div>
       </div>
-
-      {/* Top 3 Engine Lines (hidden until toggled on) */}
-      {showTopLines && (
-        <div className="card top-lines-card" aria-label="Top 3 engine lines">
-          <div className="top-lines-header">
-            <span>Top 3 lines</span>
-            {visibleAnalysis?.depth ? (
-              <span className="top-lines-depth">Depth {visibleAnalysis.depth}</span>
-            ) : null}
-          </div>
-
-          {activePly.isGameOver ? (
-            <p className="top-lines-empty">
-              Game finished ({activePly.terminalReason ?? 'Over'}).
-            </p>
-          ) : engineState.engineError ? (
-            <p className="top-lines-empty">{engineState.engineError}</p>
-          ) : !visibleAnalysis || visibleAnalysis.lines.length === 0 ? (
-            <p className="top-lines-empty">
-              {isPlaying ? 'Pause autoplay to inspect engine lines.' : 'Calculating engine lines...'}
-            </p>
-          ) : (
-            <ul className="top-lines-list">
-              {visibleAnalysis.lines.slice(0, 3).map((line) => (
-                <li key={line.multipv} className="top-line-row">
-                  <span className="top-line-eval">
-                    {formatWhiteEvalLabel(line.score, null)}
-                  </span>
-                  <span className="top-line-pv">
-                    {line.sanMoves.join(' ')}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
-
-      {/* Compact Move List */}
-      {movePairs.length > 0 && (
-        <div className="card move-list-card" ref={moveListRef} aria-label="Move list">
-          {movePairs.map((pair) => (
-            <div key={pair.moveNumber} className="move-pair">
-              <span className="move-num">{pair.moveNumber}.</span>
-              {pair.whitePly && (
-                <button
-                  type="button"
-                  className={`move-chip${!isWhatIf && currentPly === pair.whitePly.ply ? ' active' : ''}`}
-                  onClick={() => stepToPly(pair.whitePly!.ply)}
-                >
-                  {pair.whitePly.san}
-                </button>
-              )}
-              {pair.blackPly && (
-                <button
-                  type="button"
-                  className={`move-chip${!isWhatIf && currentPly === pair.blackPly.ply ? ' active' : ''}`}
-                  onClick={() => stepToPly(pair.blackPly!.ply)}
-                >
-                  {pair.blackPly.san}
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
     </section>
   );
-}
-
-class ChessSafeCheck {
-  readonly turn: Color;
-  constructor(fen: string) {
-    const parts = fen.split(' ');
-    this.turn = parts[1] === 'b' ? 'b' : 'w';
-  }
 }
