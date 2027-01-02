@@ -11,8 +11,9 @@ npm-debug.log*
 .vite/
 coverage/
 
-# Generated engine assets (populated by npm run copy:stockfish)
+# Generated engine & openings assets (populated by build scripts)
 public/stockfish/
+public/openings/
 
 # Environment & editor files
 .env

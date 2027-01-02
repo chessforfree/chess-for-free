@@ -6,9 +6,10 @@
   "type": "module",
   "scripts": {
     "copy:stockfish": "node scripts/copy-stockfish.mjs",
-    "predev": "npm run copy:stockfish",
+    "build:openings": "node scripts/build-openings.mjs",
+    "predev": "npm run copy:stockfish && npm run build:openings",
     "dev": "vite",
-    "prebuild": "npm run copy:stockfish",
+    "prebuild": "npm run copy:stockfish && npm run build:openings",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

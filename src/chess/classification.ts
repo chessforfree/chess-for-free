@@ -1,11 +1,13 @@
 import { Chess, type Color, type PieceSymbol, type Square } from 'chess.js';
-import type { TerminalOutcome } from './replay';
+import type { OpeningsBook } from './openings';
+import type { GameReplay, TerminalOutcome } from './replay';
 import type { EngineScore } from './uci';
 
-export const ANALYSIS_VERSION = 1;
+export const ANALYSIS_VERSION = 2;
 export const SAVED_LABEL_DEPTH = 12;
 
 export type MoveClassification =
+  | 'book'
   | 'brilliant'
   | 'great'
   | 'best'
@@ -40,6 +42,7 @@ export interface StoredPlyMeta {
   readonly san: string;
   readonly legalMovesBefore: number;
   readonly isRealSacrifice: boolean;
+  readonly isBookPosition?: boolean;
 }
 
 export interface CachedGameAnalysisRecord {
@@ -47,6 +50,7 @@ export interface CachedGameAnalysisRecord {
   readonly analysisVersion: number;
   readonly depth: number;
   readonly totalPlies: number;
+  readonly isStandardStart?: boolean;
   /** Unique positions keyed by ply (0..totalPlies). */
   readonly positions: Readonly<Record<number, StoredPositionEval>>;
   /** Half-move metadata keyed by ply (1..totalPlies). */
@@ -105,6 +109,7 @@ const MAX_EXCHANGE_DEPTH = 10;
 
 export function createEmptyMoveCounts(): Record<MoveClassification, number> {
   return {
+    book: 0,
     brilliant: 0,
     great: 0,
     best: 0,
@@ -271,8 +276,10 @@ export function evaluateSquareExchangeNetLoss(
   targetSquare: Square,
   moverColor: Color,
   baselineBalance?: number,
+  options?: { readonly skipValidation?: boolean },
 ): number {
-  const chess = new Chess(fenOpponentTurn);
+  const chess = new Chess();
+  chess.load(fenOpponentTurn, { skipValidation: Boolean(options?.skipValidation) });
   const baseline = baselineBalance ?? getMaterialBalance(chess, moverColor);
   const postExchangeBalance = solveSquareExchangeMinimax(
     chess,
@@ -286,7 +293,11 @@ export function evaluateSquareExchangeNetLoss(
   return Math.max(0, baseline - postExchangeBalance);
 }
 
-function flipFenToOpponentTurn(fen: string, opponentColor: Color): string | null {
+function flipFenToOpponentTurn(
+  fen: string,
+  opponentColor: Color,
+  skipValidation = false,
+): string | null {
   const parts = fen.split(' ');
   if (parts.length < 4) {
     return null;
@@ -295,10 +306,8 @@ function flipFenToOpponentTurn(fen: string, opponentColor: Color): string | null
   parts[3] = '-';
   const candidate = parts.join(' ');
   try {
-    const chess = new Chess(candidate);
-    if (chess.moves().length === 0 && chess.inCheck()) {
-      return null;
-    }
+    const chess = new Chess();
+    chess.load(candidate, { skipValidation });
     return candidate;
   } catch {
     return null;
@@ -324,6 +333,8 @@ function listMoverNonPawnSquares(chess: Chess, moverColor: Color): Square[] {
 /**
  * Detects whether a move newly offers at least a minor piece (>= 3 material)
  * that the opponent can genuinely win across the full capture sequence on a square.
+ * Works even when the mover was in check before the move so already-hanging pieces
+ * never count as new sacrifices.
  */
 export function isRealMaterialSacrifice(
   beforeFen: string,
@@ -336,30 +347,23 @@ export function isRealMaterialSacrifice(
   const chessAfter = new Chess(afterFen);
 
   const beforeBalance = getMaterialBalance(chessBefore, moverColor);
+  const wasInCheck = chessBefore.inCheck();
 
-  // Compute how much material the opponent could already take on any square before this move
+  // Always compute already-hanging losses on beforeFen, using skipValidation when mover was in check
   const beforeLosses = new Map<Square, number>();
-  if (!chessBefore.inCheck()) {
-    const beforeProbeFen = flipFenToOpponentTurn(beforeFen, opponentColor);
-    if (beforeProbeFen) {
-      try {
-        const probeChess = new Chess(beforeProbeFen);
-        if (!probeChess.isAttacked(findKingSq(probeChess, moverColor), opponentColor)) {
-          for (const sq of listMoverNonPawnSquares(chessBefore, moverColor)) {
-            beforeLosses.set(
-              sq,
-              evaluateSquareExchangeNetLoss(
-                beforeProbeFen,
-                sq,
-                moverColor,
-                beforeBalance,
-              ),
-            );
-          }
-        }
-      } catch {
-        // Ignore invalid probe positions
+  const beforeProbeFen = flipFenToOpponentTurn(beforeFen, opponentColor, wasInCheck);
+  if (beforeProbeFen) {
+    try {
+      for (const sq of listMoverNonPawnSquares(chessBefore, moverColor)) {
+        beforeLosses.set(
+          sq,
+          evaluateSquareExchangeNetLoss(beforeProbeFen, sq, moverColor, beforeBalance, {
+            skipValidation: wasInCheck,
+          }),
+        );
       }
+    } catch {
+      // Ignore invalid probe positions
     }
   }
 
@@ -390,19 +394,48 @@ export function isRealMaterialSacrifice(
   return false;
 }
 
-function findKingSq(chess: Chess, color: Color): Square {
-  const board = chess.board();
-  for (let r = 0; r < 8; r += 1) {
-    const row = board[r];
-    if (!row) continue;
-    for (let c = 0; c < 8; c += 1) {
-      const cell = row[c];
-      if (cell && cell.color === color && cell.type === 'k') {
-        return cell.square;
-      }
-    }
+/**
+ * Builds per-ply metadata (sacrifice flag, book candidate flag, legal moves count)
+ * from a parsed GameReplay and optional CC0 OpeningsBook.
+ */
+export function buildPliesMetaFromReplay(
+  replay: GameReplay,
+  openingsBook: OpeningsBook | null,
+): Record<number, StoredPlyMeta> {
+  const pliesMeta: Record<number, StoredPlyMeta> = {};
+  const isStandardStart = replay.initialFen === null;
+
+  for (let ply = 1; ply <= replay.totalPlies; ply += 1) {
+    const beforePly = replay.plies[ply - 1];
+    const afterPly = replay.plies[ply];
+    if (!beforePly || !afterPly) continue;
+
+    const legalMovesBefore = new Chess(beforePly.fen).moves().length;
+    const sacrifice =
+      legalMovesBefore > 1 && afterPly.from && afterPly.to && afterPly.color
+        ? isRealMaterialSacrifice(
+            beforePly.fen,
+            { from: afterPly.from, to: afterPly.to },
+            afterPly.fen,
+            afterPly.color,
+          )
+        : false;
+
+    const isBookPosition =
+      isStandardStart && openingsBook !== null && openingsBook.hasPosition(afterPly.fen);
+
+    pliesMeta[ply] = {
+      ply,
+      mover: afterPly.color ?? beforePly.turn,
+      uci: afterPly.uci ?? '',
+      san: afterPly.san ?? '',
+      legalMovesBefore,
+      isRealSacrifice: sacrifice,
+      isBookPosition,
+    };
   }
-  return 'e1';
+
+  return pliesMeta;
 }
 
 export interface ClassifyMoveInput {
@@ -410,6 +443,7 @@ export interface ClassifyMoveInput {
   readonly playedUci: string;
   readonly legalMovesBefore: number;
   readonly isRealSacrifice: boolean;
+  readonly canBeBook?: boolean;
   readonly beforePosition: StoredPositionEval | undefined;
   readonly afterPosition: StoredPositionEval | undefined;
 }
@@ -423,24 +457,68 @@ export interface ClassifyMoveOutput {
 }
 
 export function classifyMove(input: ClassifyMoveInput): ClassifyMoveOutput {
-  const { mover, playedUci, legalMovesBefore, isRealSacrifice, beforePosition, afterPosition } =
-    input;
+  const {
+    mover,
+    playedUci,
+    legalMovesBefore,
+    isRealSacrifice,
+    canBeBook = false,
+    beforePosition,
+    afterPosition,
+  } = input;
+
+  const hasValidBeforeAndAfter =
+    Boolean(beforePosition) &&
+    Boolean(afterPosition) &&
+    !beforePosition!.timedOut &&
+    !afterPosition!.timedOut;
+
+  const winPctBefore = hasValidBeforeAndAfter
+    ? computeWinPercentForSide(
+        beforePosition!.score,
+        mover,
+        beforePosition!.terminalOutcome,
+      )
+    : null;
+  const winPctAfter = hasValidBeforeAndAfter
+    ? computeWinPercentForSide(
+        afterPosition!.score,
+        mover,
+        afterPosition!.terminalOutcome,
+      )
+    : null;
+
+  const drop =
+    winPctBefore !== null && winPctAfter !== null
+      ? Math.max(0, winPctBefore - winPctAfter)
+      : null;
+
+  // Book takes priority over Brilliant, Great, Best, and Excellent when drop <= 5
+  if (canBeBook && drop !== null && drop <= 5) {
+    return {
+      classification: 'book',
+      winPctBefore,
+      winPctAfter,
+      drop,
+      moveAccuracy: null,
+    };
+  }
 
   if (legalMovesBefore === 1) {
     return {
       classification: 'best',
-      winPctBefore: null,
-      winPctAfter: null,
-      drop: 0,
-      moveAccuracy: 100,
+      winPctBefore,
+      winPctAfter,
+      drop: drop ?? 0,
+      moveAccuracy: drop !== null ? computeMoveAccuracy(drop) : 100,
     };
   }
 
   if (
-    !beforePosition ||
-    !afterPosition ||
-    beforePosition.timedOut ||
-    afterPosition.timedOut
+    !hasValidBeforeAndAfter ||
+    winPctBefore === null ||
+    winPctAfter === null ||
+    drop === null
   ) {
     return {
       classification: null,
@@ -451,33 +529,11 @@ export function classifyMove(input: ClassifyMoveInput): ClassifyMoveOutput {
     };
   }
 
-  const winPctBefore = computeWinPercentForSide(
-    beforePosition.score,
-    mover,
-    beforePosition.terminalOutcome,
-  );
-  const winPctAfter = computeWinPercentForSide(
-    afterPosition.score,
-    mover,
-    afterPosition.terminalOutcome,
-  );
-
-  if (winPctBefore === null || winPctAfter === null) {
-    return {
-      classification: null,
-      winPctBefore: null,
-      winPctAfter: null,
-      drop: null,
-      moveAccuracy: null,
-    };
-  }
-
-  const drop = Math.max(0, winPctBefore - winPctAfter);
   const moveAccuracy = computeMoveAccuracy(drop);
 
-  const line1 = beforePosition.topMoves[0];
-  const line2 = beforePosition.topMoves[1];
-  const topMoveUci = beforePosition.bestMoveUci ?? line1?.uci ?? null;
+  const line1 = beforePosition!.topMoves[0];
+  const line2 = beforePosition!.topMoves[1];
+  const topMoveUci = beforePosition!.bestMoveUci ?? line1?.uci ?? null;
   const isEngineTopMove = topMoveUci !== null && playedUci === topMoveUci;
 
   let classification: MoveClassification;
@@ -517,6 +573,7 @@ export function classifyMove(input: ClassifyMoveInput): ClassifyMoveOutput {
 /**
  * Derives player-specific counts, first matching ply pointers, and estimated
  * accuracy from a color-agnostic CachedGameAnalysisRecord.
+ * Book moves are excluded from accuracy and all other move counts.
  */
 export function derivePlayerGameSummary(
   record: CachedGameAnalysisRecord,
@@ -527,10 +584,14 @@ export function derivePlayerGameSummary(
   const firstMovePlyByType: Partial<Record<MoveClassification, number>> = {};
   const playerAccuracies: number[] = [];
   const classifiedPlies: ClassifiedPlyResult[] = [];
+  let bookChainIntact = record.isStandardStart !== false;
 
   for (let ply = 1; ply <= record.totalPlies; ply += 1) {
     const meta = record.pliesMeta[ply];
-    if (!meta) continue;
+    if (!meta) {
+      bookChainIntact = false;
+      continue;
+    }
 
     const beforePosition = record.positions[ply - 1];
     const afterPosition = record.positions[ply];
@@ -539,9 +600,14 @@ export function derivePlayerGameSummary(
       playedUci: meta.uci,
       legalMovesBefore: meta.legalMovesBefore,
       isRealSacrifice: meta.isRealSacrifice,
+      canBeBook: bookChainIntact && Boolean(meta.isBookPosition),
       beforePosition,
       afterPosition,
     });
+
+    if (res.classification !== 'book') {
+      bookChainIntact = false;
+    }
 
     classifiedPlies.push({
       ply,
@@ -560,7 +626,7 @@ export function derivePlayerGameSummary(
       if (firstMovePlyByType[res.classification] === undefined) {
         firstMovePlyByType[res.classification] = ply;
       }
-      if (res.moveAccuracy !== null) {
+      if (res.classification !== 'book' && res.moveAccuracy !== null) {
         playerAccuracies.push(res.moveAccuracy);
       }
     }

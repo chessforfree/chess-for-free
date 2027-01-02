@@ -366,6 +366,27 @@ export async function getAllCachedAnalyses(): Promise<
   }
 }
 
+export async function deleteCachedAnalysis(
+  url: string,
+): Promise<CacheOperationResult<void>> {
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openDatabase();
+    const tx = db.transaction(STORE_ANALYSES, 'readwrite');
+    tx.objectStore(STORE_ANALYSES).delete(url);
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Delete analysis failed'));
+      tx.onabort = () => reject(tx.error ?? new Error('Delete analysis aborted'));
+    });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, notice: classifyStorageError(err) };
+  } finally {
+    db?.close();
+  }
+}
+
 export async function clearPlayerCache(
   username: string,
 ): Promise<CacheOperationResult<void>> {

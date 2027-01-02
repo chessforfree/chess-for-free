@@ -6,9 +6,10 @@ import {
   type CachedGameAnalysisRecord,
 } from '../chess/classification';
 import type { ChessGameSummary } from '../chess/games';
+import { createOpeningsBook } from '../chess/openings';
 import {
   GameAnalysisCoordinator,
-  upgradeRecordAnalysisVersion,
+  recalculateStaleAnalysisRecords,
   type AnalysisCoordinatorStatus,
   type EnginePort,
 } from './analysisCoordinator';
@@ -62,28 +63,12 @@ class MockCoordinatorEngine implements EnginePort {
 
 describe('GameAnalysisCoordinator', () => {
   it('saves progress after each position, sends ucinewgame per game, never analyses twice, and skips stalemate/draw engine calls', async () => {
-    const stalematePgn = `[Event "Test"]
-[White "Razkkkk"]
-[Black "Opp"]
-[Result "1/2-1/2"]
-
-1. e4 e5 2. Qh5 1/2-1/2
-`;
-    // Construct real stalemate game (3 plies -> ply 3 is stalemate? Let's use fastest real stalemate PGN or check draw FEN; actually let's use real 10-move Sam Loyd stalemate OR short FEN game!)
-    const stalemateFenPgn = `[Event "Test"]
-[FEN "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1"]
-[SetUp "1"]
-
-1. Qg7# 1-0
-`;
     const realStalematePgn = `[Event "Test"]
 [FEN "7k/5Q2/5K2/8/8/8/8/8 w - - 0 1"]
 [SetUp "1"]
 
 1. Qg6 1/2-1/2
 `;
-    void stalematePgn;
-    void stalemateFenPgn;
 
     const gOld = makeGame('https://www.chess.com/game/live/old', 1000, 'OldOpp');
     const gNew = makeGame('https://www.chess.com/game/live/new', 2000, 'NewOpp');
@@ -121,6 +106,7 @@ describe('GameAnalysisCoordinator', () => {
     const coord = new GameAnalysisCoordinator({
       engine,
       loadPgn: async () => realStalematePgn,
+      loadOpenings: async () => createOpeningsBook({}),
       saveAnalysis: async (rec) => {
         store.set(rec.url, rec);
         savedSnapshots.push(rec);
@@ -130,7 +116,6 @@ describe('GameAnalysisCoordinator', () => {
       now: () => fakeNow,
     });
 
-    // Only gNew and gOld loaded; newest first means gNew starts first
     coord.setGamesAndAnalyses([gOld, gNew], store);
 
     await vi.waitFor(() => {
@@ -138,7 +123,6 @@ describe('GameAnalysisCoordinator', () => {
       expect(store.get(gOld.url)?.isComplete).toBe(true);
     });
 
-    // Only 1 engine call per game! (Ply 0 evaluated by Stockfish; Ply 1 is stalemate -> scored 50 without calling engine)
     expect(engine.requests).toHaveLength(2);
     expect(engine.requests[0]!.newGame).toBe(true);
     expect(engine.requests[0]!.depth).toBe(SAVED_LABEL_DEPTH);
@@ -156,6 +140,7 @@ describe('GameAnalysisCoordinator', () => {
     const coord2 = new GameAnalysisCoordinator({
       engine,
       loadPgn: async () => realStalematePgn,
+      loadOpenings: async () => createOpeningsBook({}),
       saveAnalysis: async (rec) => {
         store.set(rec.url, rec);
       },
@@ -185,12 +170,12 @@ describe('GameAnalysisCoordinator', () => {
     const store = new Map<string, CachedGameAnalysisRecord>();
     let fakeNow = 1000;
 
-    // Seed gOpened with ply 0 already saved (as if interrupted before ply 1)
     store.set(gOpened.url, {
       url: gOpened.url,
       analysisVersion: ANALYSIS_VERSION,
       depth: 12,
       totalPlies: 3,
+      isStandardStart: true,
       positions: {
         0: {
           ply: 0,
@@ -215,6 +200,7 @@ describe('GameAnalysisCoordinator', () => {
     const coord = new GameAnalysisCoordinator({
       engine,
       loadPgn: async () => twoMovePgn,
+      loadOpenings: async () => createOpeningsBook({}),
       saveAnalysis: async (rec) => {
         store.set(rec.url, rec);
       },
@@ -223,7 +209,6 @@ describe('GameAnalysisCoordinator', () => {
       now: () => fakeNow,
     });
 
-    // Respond manually to test preemption cleanly
     coord.setGamesAndAnalyses([gQueue, gOpened], store);
     coord.setContext({
       isAnalyseActive: true,
@@ -233,14 +218,12 @@ describe('GameAnalysisCoordinator', () => {
       queuePaused: false,
     });
 
-    // Should pick Priority 2 (openedGame gOpened, resuming from ply 1 — skipping saved ply 0!)
     await vi.waitFor(() => {
       expect(engine.requests).toHaveLength(1);
     });
     expect(engine.requests[0]!.positionCommand).toBe('position startpos moves e2e4');
     expect(engine.requests[0]!.newGame).toBe(true);
 
-    // Before Priority 2 finishes ply 1, user requests Priority 1 live position at depth 18!
     const liveCompleted = vi.fn();
     coord.requestLivePosition({
       gameUrl: gOpened.url,
@@ -259,7 +242,6 @@ describe('GameAnalysisCoordinator', () => {
     expect(engine.requests[1]!.depth).toBe(18);
     expect(coord.getStatus().mode).toBe('live');
 
-    // Time jumps while paused/live; live completes at depth 18
     fakeNow += 5000;
     engine.requests[1]!.onComplete({
       depth: 18,
@@ -283,19 +265,17 @@ describe('GameAnalysisCoordinator', () => {
     });
     expect(liveCompleted).toHaveBeenCalledTimes(1);
 
-    // Now Priority 2 resumes automatically on gOpened at depth 12 (never writing depth 18 into store!)
     await vi.waitFor(() => {
       expect(engine.requests).toHaveLength(3);
     });
     expect(engine.requests[2]!.depth).toBe(12);
     expect(engine.requests[2]!.positionCommand).toBe('position startpos moves e2e4');
 
-    // Finish remaining 3 plies of gOpened; mark one as timedOut to verify no label is saved for timed-out search
     for (let i = 2; i <= 4; i += 1) {
       await vi.waitFor(() => expect(engine.requests.length).toBeGreaterThanOrEqual(i + 1));
       const req = engine.requests[i]!;
       fakeNow += 100;
-      const timedOut = i === 3; // simulate 25s timeout on ply 2
+      const timedOut = i === 3;
       req.onComplete({
         depth: timedOut ? 8 : 12,
         lines: [
@@ -323,16 +303,14 @@ describe('GameAnalysisCoordinator', () => {
     });
 
     const openedRecord = store.get(gOpened.url)!;
-    // Prior 300ms + 3 * 100ms = 600ms (excludes the 5000ms spent in Priority 1!)
     expect(openedRecord.activeElapsedMs).toBe(600);
     expect(openedRecord.depth).toBe(12);
-    // Moves touching timedOut ply 2 must have null classification
+
     const openedSummary = derivePlayerGameSummary(openedRecord, 'white');
     expect(openedSummary.plies[1]?.classification).toBeNull();
     expect(openedSummary.plies[2]?.classification).toBeNull();
     expect(openedSummary.plies[0]?.classification).not.toBeNull();
 
-    // Priority 3 (queue) stayed paused while in Analyse; leaving Analyse starts gQueue!
     expect(store.get(gQueue.url)).toBeUndefined();
     coord.setContext({
       isAnalyseActive: false,
@@ -347,12 +325,170 @@ describe('GameAnalysisCoordinator', () => {
     });
     expect(engine.requests[5]!.newGame).toBe(true);
 
-    // Also test upgradeRecordAnalysisVersion recalculates stale version without re-running engine
-    const stale = { ...openedRecord, analysisVersion: 0 };
-    const upgraded = upgradeRecordAnalysisVersion(stale, 99999);
-    expect(upgraded.upgraded).toBe(true);
-    expect(upgraded.record.analysisVersion).toBe(ANALYSIS_VERSION);
-
     coord.dispose();
+  });
+
+  it('skips unloadable PGN, unparseable PGN, and engine errors with a short notice, never marks them analysed, and continues to the next game', async () => {
+    const gMissing = makeGame('https://www.chess.com/game/live/missing', 4000, 'MissingPgn');
+    const gBroken = makeGame('https://www.chess.com/game/live/broken', 3000, 'BrokenPgn');
+    const gErr = makeGame('https://www.chess.com/game/live/engerr', 2000, 'EngineFail');
+    const gGood = makeGame('https://www.chess.com/game/live/good', 1000, 'GoodOpp');
+
+    const stalematePgn = `[Event "Test"]
+[FEN "7k/5Q2/5K2/8/8/8/8/8 w - - 0 1"]
+[SetUp "1"]
+
+1. Qg6 1/2-1/2
+`;
+
+    const engine = new MockCoordinatorEngine();
+    engine.autoResponder = (req) => {
+      if (req.positionCommand.includes('moves')) {
+        // Trigger engine error on ply 1 of gErr? No, gErr has 2 plies (`1. e4`), fail on ply 0 for gErr
+        req.onError('Engine error');
+        return;
+      }
+      if (req.fen.startsWith('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP')) {
+        // Standard startpos -> gErr
+        req.onError('Engine crash on startpos');
+        return;
+      }
+      req.onComplete({
+        depth: 12,
+        lines: [
+          {
+            multipv: 1,
+            depth: 12,
+            score: { type: 'cp', value: 80 },
+            uciMoves: ['f7g6'],
+            sanMoves: ['1. Qg6'],
+            bestMoveUci: 'f7g6',
+            bestMoveFrom: 'f7',
+            bestMoveTo: 'g6',
+          },
+        ],
+        bestMoveUci: 'f7g6',
+        bestMoveFrom: 'f7',
+        bestMoveTo: 'g6',
+        isFinal: true,
+        timedOut: false,
+      });
+    };
+
+    const store = new Map<string, CachedGameAnalysisRecord>();
+    const notices: string[] = [];
+
+    const coord = new GameAnalysisCoordinator({
+      engine,
+      loadPgn: async (game) => {
+        if (game.url === gMissing.url) return null;
+        if (game.url === gBroken.url) return '1. invalidmove99';
+        if (game.url === gErr.url) return '1. e4 e5 1-0';
+        return stalematePgn;
+      },
+      loadOpenings: async () => createOpeningsBook({}),
+      saveAnalysis: async (rec) => {
+        store.set(rec.url, rec);
+      },
+      onRecordUpdated: () => undefined,
+      onStatusChanged: (s) => {
+        if (s.notice) notices.push(s.notice);
+      },
+    });
+
+    coord.setGamesAndAnalyses([gGood, gErr, gBroken, gMissing], store);
+
+    await vi.waitFor(() => {
+      expect(store.get(gGood.url)?.isComplete).toBe(true);
+    });
+
+    // Missing, Broken, and Errored games were NEVER marked analysed/complete, each raised a notice, and gGood still ran!
+    expect(store.get(gMissing.url)).toBeUndefined();
+    expect(store.get(gBroken.url)).toBeUndefined();
+    expect(store.get(gErr.url)?.isComplete).not.toBe(true);
+    expect(notices.length).toBeGreaterThanOrEqual(3);
+    coord.dispose();
+  });
+
+  it('recalculates sacrifice and Book flags on stale records without re-running Stockfish, and deletes stale records missing their PGN', async () => {
+    const book = createOpeningsBook({
+      'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq -': 'B00|King\'s Pawn Game',
+    });
+
+    const staleWithPgn: CachedGameAnalysisRecord = {
+      url: 'https://www.chess.com/game/live/stale-pgn',
+      analysisVersion: 1,
+      depth: 12,
+      totalPlies: 1,
+      positions: {
+        0: {
+          ply: 0,
+          depth: 12,
+          score: { type: 'cp', value: 20 },
+          bestMoveUci: 'e2e4',
+          topMoves: [{ uci: 'e2e4', score: { type: 'cp', value: 20 } }],
+          timedOut: false,
+          terminalOutcome: null,
+        },
+        1: {
+          ply: 1,
+          depth: 12,
+          score: { type: 'cp', value: 20 },
+          bestMoveUci: 'e7e5',
+          topMoves: [{ uci: 'e7e5', score: { type: 'cp', value: 20 } }],
+          timedOut: false,
+          terminalOutcome: null,
+        },
+      },
+      pliesMeta: {
+        // Pretend v1 had wrong sacrifice/no book flags
+        1: {
+          ply: 1,
+          mover: 'w',
+          uci: 'e2e4',
+          san: 'e4',
+          legalMovesBefore: 20,
+          isRealSacrifice: true,
+          isBookPosition: false,
+        },
+      },
+      activeElapsedMs: 500,
+      isComplete: true,
+      updatedAt: 1000,
+    };
+
+    const staleMissingPgn: CachedGameAnalysisRecord = {
+      ...staleWithPgn,
+      url: 'https://www.chess.com/game/live/stale-missing-pgn',
+    };
+
+    const saved = vi.fn(async () => undefined);
+    const deleted = vi.fn(async () => undefined);
+
+    const hydrated = await recalculateStaleAnalysisRecords({
+      records: [staleWithPgn, staleMissingPgn],
+      loadPgn: async (url) =>
+        url === staleWithPgn.url ? '1. e4 *' : null,
+      loadOpenings: async () => book,
+      saveAnalysis: saved,
+      deleteAnalysis: deleted,
+      nowMs: 5000,
+    });
+
+    // Stale with PGN upgraded in-place cleanly without running Stockfish
+    const upgraded = hydrated.get(staleWithPgn.url)!;
+    expect(upgraded.analysisVersion).toBe(ANALYSIS_VERSION);
+    expect(upgraded.positions).toEqual(staleWithPgn.positions);
+    expect(upgraded.pliesMeta[1]?.isRealSacrifice).toBe(false);
+    expect(upgraded.pliesMeta[1]?.isBookPosition).toBe(true);
+    expect(saved).toHaveBeenCalledTimes(1);
+
+    // Derive labels on upgraded record -> Book!
+    const summary = derivePlayerGameSummary(upgraded, 'white');
+    expect(summary.plies[0]?.classification).toBe('book');
+
+    // Stale without PGN was deleted so it will be analysed again later
+    expect(hydrated.has(staleMissingPgn.url)).toBe(false);
+    expect(deleted).toHaveBeenCalledWith(staleMissingPgn.url);
   });
 });

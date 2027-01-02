@@ -35,6 +35,9 @@ jobs:
       - name: Copy Stockfish assets
         run: npm run copy:stockfish
 
+      - name: Build openings dataset
+        run: npm run build:openings
+
       - name: Typecheck
         run: npm run typecheck
 

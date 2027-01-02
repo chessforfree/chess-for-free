@@ -1,0 +1,4 @@
+Source: lichess-org/chess-openings
+URL: https://github.com/lichess-org/chess-openings
+License: CC0 1.0 Universal (Creative Commons Zero Public Domain Dedication)
+Files: a.tsv, b.tsv, c.tsv, d.tsv, e.tsv, COPYING.txt

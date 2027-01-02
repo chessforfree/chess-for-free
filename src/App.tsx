@@ -10,9 +10,10 @@ import {
   validateUsername,
   type ChessGameSummary,
 } from './chess/games';
+import { loadOpeningsBook } from './chess/openings';
 import {
   GameAnalysisCoordinator,
-  upgradeRecordAnalysisVersion,
+  recalculateStaleAnalysisRecords,
   type AnalysisCoordinatorStatus,
 } from './services/analysisCoordinator';
 import {
@@ -33,6 +34,7 @@ import {
 import {
   clearAllCache,
   clearPlayerCache,
+  deleteCachedAnalysis,
   getAllCachedAnalyses,
   getCachedGamePgn,
   getCachedProfile,
@@ -87,6 +89,7 @@ const INITIAL_QUEUE_STATUS: AnalysisCoordinatorStatus = {
   lastGameDurationMs: null,
   averageGameDurationMs: null,
   error: null,
+  notice: null,
 };
 
 export function App() {
@@ -121,6 +124,8 @@ export function App() {
 
   const [profile, setProfile] = useState<ChessComProfile | null>(null);
   const [games, setGames] = useState<ChessGameSummary[]>([]);
+  const gamesRef = useRef<ChessGameSummary[]>(games);
+  gamesRef.current = games;
   const [archiveUrls, setArchiveUrls] = useState<string[]>([]);
   const [failedMonths, setFailedMonths] = useState<FailedMonthItem[]>([]);
   const [loadingProgress, setLoadingProgress] = useState<{
@@ -206,6 +211,7 @@ export function App() {
         }
         return null;
       },
+      loadOpenings: () => loadOpeningsBook().catch(() => null),
       saveAnalysis: async (record) => {
         const res = await saveCachedAnalysis(record);
         if (!res.ok && res.notice) {
@@ -256,17 +262,32 @@ export function App() {
       }
       if (!res.value) return;
 
-      const hydrated = new Map<string, CachedGameAnalysisRecord>();
-      for (const rec of res.value) {
-        const { record, upgraded } = upgradeRecordAnalysisVersion(rec, Date.now());
-        hydrated.set(record.url, record);
-        if (upgraded) {
-          void saveCachedAnalysis(record);
-        }
-      }
+      const hydrated = await recalculateStaleAnalysisRecords({
+        records: res.value,
+        loadPgn: async (url) => {
+          const mem = memoryPgnsRef.current.get(url);
+          if (mem) return mem;
+          const cached = await getCachedGamePgn(url);
+          if (cached.ok && cached.value) {
+            memoryPgnsRef.current.set(url, cached.value);
+            return cached.value;
+          }
+          return null;
+        },
+        loadOpenings: () => loadOpeningsBook().catch(() => null),
+        saveAnalysis: async (record) => {
+          await saveCachedAnalysis(record);
+        },
+        deleteAnalysis: async (url) => {
+          await deleteCachedAnalysis(url);
+        },
+        nowMs: Date.now(),
+      });
+      if (!active) return;
+
       analysesByUrlRef.current = hydrated;
       setAnalysesByUrl(hydrated);
-      coordinatorRef.current?.setGamesAndAnalyses(games, hydrated);
+      coordinatorRef.current?.setGamesAndAnalyses(gamesRef.current, hydrated);
     })();
     return () => {
       active = false;

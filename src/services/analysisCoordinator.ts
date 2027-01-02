@@ -1,13 +1,14 @@
-import { Chess, type Color } from 'chess.js';
+import type { Color } from 'chess.js';
 import {
   ANALYSIS_VERSION,
   SAVED_LABEL_DEPTH,
-  isRealMaterialSacrifice,
+  buildPliesMetaFromReplay,
   type CachedGameAnalysisRecord,
   type StoredPlyMeta,
   type StoredPositionEval,
 } from '../chess/classification';
 import type { ChessGameSummary } from '../chess/games';
+import type { OpeningsBook } from '../chess/openings';
 import { buildUciPositionCommand, parseGameReplay } from '../chess/replay';
 import type { EngineAnalysis } from '../chess/uci';
 import type { AnalyzePositionRequest } from './stockfishEngine';
@@ -34,6 +35,7 @@ export interface AnalysisCoordinatorStatus {
   readonly lastGameDurationMs: number | null;
   readonly averageGameDurationMs: number | null;
   readonly error: string | null;
+  readonly notice: string | null;
 }
 
 export interface LivePositionRequest {
@@ -52,6 +54,7 @@ export interface LivePositionRequest {
 export interface CoordinatorDependencies {
   readonly engine: EnginePort;
   readonly loadPgn: (game: ChessGameSummary) => Promise<string | null>;
+  readonly loadOpenings: () => Promise<OpeningsBook | null>;
   readonly saveAnalysis: (record: CachedGameAnalysisRecord) => Promise<void>;
   readonly onRecordUpdated: (record: CachedGameAnalysisRecord) => void;
   readonly onStatusChanged: (status: AnalysisCoordinatorStatus) => void;
@@ -68,26 +71,77 @@ export interface CoordinatorContext {
 }
 
 /**
- * Re-tags any completed record whose stored analysisVersion is older than
- * `ANALYSIS_VERSION`, allowing pure rule updates to recalculate counts/accuracy
- * without re-running Stockfish.
+ * Upgrades any cached analysis records whose stored analysisVersion is older than
+ * `ANALYSIS_VERSION` by recalculating sacrifice & Book metadata directly from
+ * their PGN without re-running Stockfish.
+ * If a stale record's PGN cannot be loaded or parsed, deletes the stale record so
+ * the game can be analysed cleanly later.
  */
-export function upgradeRecordAnalysisVersion(
-  record: CachedGameAnalysisRecord,
-  nowMs: number,
-): { readonly record: CachedGameAnalysisRecord; readonly upgraded: boolean } {
-  if (!record.isComplete || record.analysisVersion >= ANALYSIS_VERSION) {
-    return { record, upgraded: false };
+export async function recalculateStaleAnalysisRecords(params: {
+  readonly records: readonly CachedGameAnalysisRecord[];
+  readonly loadPgn: (url: string) => Promise<string | null>;
+  readonly loadOpenings: () => Promise<OpeningsBook | null>;
+  readonly saveAnalysis: (record: CachedGameAnalysisRecord) => Promise<void>;
+  readonly deleteAnalysis: (url: string) => Promise<void>;
+  readonly nowMs?: number;
+}): Promise<Map<string, CachedGameAnalysisRecord>> {
+  const result = new Map<string, CachedGameAnalysisRecord>();
+  const stale = params.records.filter(
+    (rec) => rec.analysisVersion < ANALYSIS_VERSION,
+  );
+  const fresh = params.records.filter(
+    (rec) => rec.analysisVersion >= ANALYSIS_VERSION,
+  );
+
+  for (const rec of fresh) {
+    result.set(rec.url, rec);
   }
-  return {
-    upgraded: true,
-    record: {
-      ...record,
+
+  if (stale.length === 0) {
+    return result;
+  }
+
+  const openingsBook = await params.loadOpenings();
+  if (!openingsBook) {
+    // Keep stale records untouched if openings book isn't available yet
+    for (const rec of stale) {
+      result.set(rec.url, rec);
+    }
+    return result;
+  }
+
+  const nowMs = params.nowMs ?? Date.now();
+  for (const rec of stale) {
+    const pgn = await params.loadPgn(rec.url);
+    if (!pgn) {
+      await params.deleteAnalysis(rec.url);
+      continue;
+    }
+
+    const replay = parseGameReplay(pgn);
+    if (replay.error) {
+      await params.deleteAnalysis(rec.url);
+      continue;
+    }
+
+    const updatedPliesMeta = buildPliesMetaFromReplay(replay, openingsBook);
+    const upgraded: CachedGameAnalysisRecord = {
+      ...rec,
       analysisVersion: ANALYSIS_VERSION,
+      totalPlies: replay.totalPlies,
+      isStandardStart: replay.initialFen === null,
+      pliesMeta: updatedPliesMeta,
       updatedAt: nowMs,
-    },
-  };
+    };
+
+    await params.saveAnalysis(upgraded);
+    result.set(upgraded.url, upgraded);
+  }
+
+  return result;
 }
+
+type EvaluateOutcome = 'done' | 'preempted' | 'skipped';
 
 /**
  * Coordinates a single shared Stockfish engine with 3 strict priority tiers:
@@ -102,6 +156,7 @@ export class GameAnalysisCoordinator {
 
   private gamesNewestFirst: readonly ChessGameSummary[] = [];
   private analysesByUrl = new Map<string, CachedGameAnalysisRecord>();
+  private skippedUrlsThisSession = new Set<string>();
   private context: CoordinatorContext = {
     isAnalyseActive: false,
     openedGame: null,
@@ -131,6 +186,7 @@ export class GameAnalysisCoordinator {
     lastGameDurationMs: null,
     averageGameDurationMs: null,
     error: null,
+    notice: null,
   };
 
   constructor(deps: CoordinatorDependencies) {
@@ -179,7 +235,6 @@ export class GameAnalysisCoordinator {
   requestLivePosition(req: LivePositionRequest): void {
     if (this.disposed) return;
 
-    // Preempt any running depth-12 game/queue step immediately (Priority 1 wins)
     this.cancelBackgroundRun();
     this.liveActive = true;
     const isNewGame = this.lastEngineGameUrl !== req.gameUrl;
@@ -322,8 +377,11 @@ export class GameAnalysisCoordinator {
       if (!opened || !this.context.openedGamePgn) {
         return null;
       }
+      if (this.skippedUrlsThisSession.has(opened.url)) {
+        return null;
+      }
       const existing = this.analysesByUrl.get(opened.url);
-      if (existing?.isComplete) {
+      if (existing?.isComplete && existing.analysisVersion >= ANALYSIS_VERSION) {
         return null;
       }
       return {
@@ -339,8 +397,11 @@ export class GameAnalysisCoordinator {
     }
 
     for (const game of this.gamesNewestFirst) {
+      if (this.skippedUrlsThisSession.has(game.url)) {
+        continue;
+      }
       const existing = this.analysesByUrl.get(game.url);
-      if (!existing?.isComplete) {
+      if (!existing?.isComplete || existing.analysisVersion < ANALYSIS_VERSION) {
         return {
           priority: 'queue',
           game,
@@ -367,14 +428,17 @@ export class GameAnalysisCoordinator {
         }
 
         const runGen = this.loopGeneration;
-        const ok = await this.evaluateGame(target.game, target.inlinePgn, target.priority, runGen);
-        if (!ok) {
-          if (runGen !== this.loopGeneration || this.liveActive) {
-            shouldReschedule = true;
-          }
-          break;
+        const outcome = await this.evaluateGame(
+          target.game,
+          target.inlinePgn,
+          target.priority,
+          runGen,
+        );
+        if (outcome === 'skipped') {
+          // Continue with the next game cleanly; never stop the entire queue
+          continue;
         }
-        if (runGen !== this.loopGeneration) {
+        if (outcome === 'preempted' || runGen !== this.loopGeneration) {
           shouldReschedule = true;
           break;
         }
@@ -401,23 +465,52 @@ export class GameAnalysisCoordinator {
     }
   }
 
+  private skipGameWithNotice(url: string, notice: string): 'skipped' {
+    this.skippedUrlsThisSession.add(url);
+    this.emitStatus({ notice });
+    return 'skipped';
+  }
+
   private async evaluateGame(
     game: ChessGameSummary,
     inlinePgn: string | null,
     priority: 'opened_game' | 'queue',
     runGen: number,
-  ): Promise<boolean> {
+  ): Promise<EvaluateOutcome> {
     const isStale = () =>
       this.disposed || runGen !== this.loopGeneration || this.liveActive;
 
-    const pgn = inlinePgn ?? (await this.deps.loadPgn(game));
-    if (isStale()) return false;
+    let pgn: string | null = null;
+    try {
+      pgn = inlinePgn ?? (await this.deps.loadPgn(game));
+    } catch {
+      pgn = null;
+    }
+    if (isStale()) return 'preempted';
 
     if (!pgn) {
-      return false;
+      return this.skipGameWithNotice(
+        game.url,
+        `Skipped game vs ${game.opponentUsername} (moves unavailable).`,
+      );
     }
 
     const replay = parseGameReplay(pgn);
+    if (replay.error) {
+      return this.skipGameWithNotice(
+        game.url,
+        `Skipped game vs ${game.opponentUsername} (could not parse PGN).`,
+      );
+    }
+
+    let openingsBook: OpeningsBook | null = null;
+    try {
+      openingsBook = await this.deps.loadOpenings();
+    } catch {
+      openingsBook = null;
+    }
+    if (isStale()) return 'preempted';
+
     const existing = this.analysesByUrl.get(game.url);
     const canResume =
       existing &&
@@ -432,35 +525,7 @@ export class GameAnalysisCoordinator {
 
     const pliesMeta: Record<number, StoredPlyMeta> = canResume
       ? { ...existing.pliesMeta }
-      : {};
-
-    if (!canResume || Object.keys(pliesMeta).length < replay.totalPlies) {
-      for (let ply = 1; ply <= replay.totalPlies; ply += 1) {
-        const beforePly = replay.plies[ply - 1];
-        const afterPly = replay.plies[ply];
-        if (!beforePly || !afterPly) continue;
-
-        const legalMovesBefore = new Chess(beforePly.fen).moves().length;
-        const sacrifice =
-          legalMovesBefore > 1 && afterPly.from && afterPly.to && afterPly.color
-            ? isRealMaterialSacrifice(
-                beforePly.fen,
-                { from: afterPly.from, to: afterPly.to },
-                afterPly.fen,
-                afterPly.color,
-              )
-            : false;
-
-        pliesMeta[ply] = {
-          ply,
-          mover: afterPly.color ?? beforePly.turn,
-          uci: afterPly.uci ?? '',
-          san: afterPly.san ?? '',
-          legalMovesBefore,
-          isRealSacrifice: sacrifice,
-        };
-      }
-    }
+      : buildPliesMetaFromReplay(replay, openingsBook);
 
     // Score terminal positions (including stalemate/draws as 50) without calling engine
     for (let ply = 0; ply <= replay.totalPlies; ply += 1) {
@@ -489,6 +554,7 @@ export class GameAnalysisCoordinator {
         analysisVersion: ANALYSIS_VERSION,
         depth: SAVED_LABEL_DEPTH,
         totalPlies: replay.totalPlies,
+        isStandardStart: replay.initialFen === null,
         positions: { ...positions },
         pliesMeta: { ...pliesMeta },
         activeElapsedMs,
@@ -498,14 +564,13 @@ export class GameAnalysisCoordinator {
       };
     };
 
-    // Handle 0-move / all-terminal games immediately
     if (countDone() >= totalPositions) {
       const doneRecord = buildRecord(true);
       this.analysesByUrl.set(game.url, doneRecord);
       await this.deps.saveAnalysis(doneRecord);
       this.deps.onRecordUpdated(doneRecord);
       this.recomputeDurationStats();
-      return true;
+      return 'done';
     }
 
     this.emitStatus({
@@ -522,7 +587,7 @@ export class GameAnalysisCoordinator {
         continue;
       }
       if (isStale()) {
-        return false;
+        return 'preempted';
       }
 
       const plyObj = replay.plies[ply];
@@ -544,11 +609,13 @@ export class GameAnalysisCoordinator {
       });
 
       if (stepRes.cancelled || isStale()) {
-        return false;
+        return 'preempted';
       }
       if (stepRes.error !== null) {
-        this.emitStatus({ error: stepRes.error });
-        return false;
+        return this.skipGameWithNotice(
+          game.url,
+          `Skipped game vs ${game.opponentUsername} (engine error).`,
+        );
       }
 
       const elapsed = Math.max(0, this.now() - t0);
@@ -582,7 +649,7 @@ export class GameAnalysisCoordinator {
         if (isComplete) {
           this.recomputeDurationStats();
         }
-        return false;
+        return 'preempted';
       }
 
       this.deps.onRecordUpdated(partialOrDoneRecord);
@@ -598,7 +665,7 @@ export class GameAnalysisCoordinator {
       });
     }
 
-    return true;
+    return 'done';
   }
 
   private runSingleEnginePosition(params: {

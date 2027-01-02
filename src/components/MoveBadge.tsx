@@ -6,6 +6,7 @@ export interface MoveBadgeMeta {
 }
 
 export const MOVE_BADGE_META: Readonly<Record<MoveClassification, MoveBadgeMeta>> = {
+  book: { label: 'Book', color: '#1d4ed8' },
   brilliant: { label: 'Brilliant', color: '#4f46e5' },
   great: { label: 'Great', color: '#0f766e' },
   best: { label: 'Best', color: '#089a6c' },
@@ -24,6 +25,35 @@ interface MoveBadgeProps {
 
 function renderShape(classification: MoveClassification) {
   switch (classification) {
+    case 'book':
+      // Deep sapphire rounded bookmark crest with crisp open folio + ribbon
+      return (
+        <svg viewBox="0 0 32 32" className="move-badge-svg" aria-hidden="true">
+          <path
+            d="M6 4.5 H26 C27.4 4.5 28.5 5.6 28.5 7 V27.5 L16 23.2 L3.5 27.5 V7 C3.5 5.6 4.6 4.5 6 4.5 Z"
+            fill="#1d4ed8"
+            stroke="#ffffff"
+            strokeWidth="2.2"
+            strokeLinejoin="round"
+          />
+          <path
+            d="M8.5 10.5 C11.5 9.5 14 10.2 16 11.8 C18 10.2 20.5 9.5 23.5 10.5 V19.2 C20.5 18.2 18 18.9 16 20.3 C14 18.9 11.5 18.2 8.5 19.2 Z"
+            fill="none"
+            stroke="#ffffff"
+            strokeWidth="2.1"
+            strokeLinejoin="round"
+          />
+          <line
+            x1="16"
+            y1="11.8"
+            x2="16"
+            y2="20.1"
+            stroke="#ffffff"
+            strokeWidth="2"
+            strokeLinecap="round"
+          />
+        </svg>
+      );
     case 'brilliant':
       // Rounded 4-point diamond + twin sparkle
       return (

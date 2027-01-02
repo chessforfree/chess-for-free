@@ -107,6 +107,17 @@ export function SettingsScreen({
             ).
           </li>
           <li>
+            Opening book:{' '}
+            <a
+              href="https://github.com/lichess-org/chess-openings"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              lichess-org/chess-openings
+            </a>{' '}
+            (CC0-1.0 public domain).
+          </li>
+          <li>
             Chess pieces: <strong>cburnett</strong> SVG set by Colin M. L. Burnett (GPLv2+, via{' '}
             <code>lichess-org/lila</code>).
           </li>

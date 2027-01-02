@@ -340,4 +340,99 @@ describe('Color-independent CachedGameAnalysisRecord & per-player summaries', ()
     expect(blackSummary.firstMovePlyByType.blunder).toBe(2);
     expect(blackSummary.estimatedAccuracy!).toBeLessThan(35);
   });
+
+  it('still detects already-hanging pieces when the mover is in check before the move', () => {
+    // White King e1 is IN CHECK from Black Qh4+; White Nc3 is ALREADY undefended and attacked by Black Bb4.
+    // Escaping check with Ke2 leaves Nc3 hanging, but Nc3 was already hanging before the move.
+    const checkFen = 'rnb1k1nr/pppp1ppp/8/8/1b5q/2N2P2/P1PP2PP/R1BQKBNR w KQkq - 0 1';
+    const c1 = new Chess(checkFen);
+    const escapeMove = c1.move('Ke2');
+    expect(
+      isRealMaterialSacrifice(
+        checkFen,
+        { from: escapeMove.from, to: escapeMove.to },
+        c1.fen(),
+        'w',
+      ),
+    ).toBe(false);
+  });
+
+  it('labels Book moves cleanly, enforces drop <= 5, breaks chain on bad moves, and excludes Book from accuracy & other counts', () => {
+    const shared: CachedGameAnalysisRecord = {
+      url: 'https://www.chess.com/game/live/book-test',
+      analysisVersion: ANALYSIS_VERSION,
+      depth: 12,
+      totalPlies: 4,
+      isStandardStart: true,
+      positions: {
+        0: makeEval(0, 20, { topMoves: [{ uci: 'e2e4', cpWhite: 20 }] }), // Win% ~ 51.8%
+        1: makeEval(1, 20, { topMoves: [{ uci: 'e7e5', cpWhite: 20 }] }), // White played Best & Book (drop 0 <= 5)
+        2: makeEval(2, 20, { topMoves: [{ uci: 'g1f3', cpWhite: 20 }] }), // Black played Best & Book (drop 0 <= 5)
+        3: makeEval(3, -180, { topMoves: [{ uci: 'b8c6', cpWhite: -180 }] }), // White blundered drop ~ 18.8 > 5 even though isBookPosition=true!
+        4: makeEval(4, -180), // Black played top move b8c6, but earlier move wasn't Book!
+      },
+      pliesMeta: {
+        1: {
+          ply: 1,
+          mover: 'w',
+          uci: 'e2e4',
+          san: 'e4',
+          legalMovesBefore: 20,
+          isRealSacrifice: false,
+          isBookPosition: true,
+        },
+        2: {
+          ply: 2,
+          mover: 'b',
+          uci: 'e7e5',
+          san: 'e5',
+          legalMovesBefore: 20,
+          isRealSacrifice: false,
+          isBookPosition: true,
+        },
+        3: {
+          ply: 3,
+          mover: 'w',
+          uci: 'd1h5',
+          san: 'Qh5',
+          legalMovesBefore: 29,
+          isRealSacrifice: false,
+          isBookPosition: true, // in dataset, BUT drop > 5 -> must NOT hide bad move!
+        },
+        4: {
+          ply: 4,
+          mover: 'b',
+          uci: 'b8c6',
+          san: 'Nc6',
+          legalMovesBefore: 20,
+          isRealSacrifice: false,
+          isBookPosition: true, // earlier ply 3 wasn't Book -> ply 4 cannot be Book!
+        },
+      },
+      activeElapsedMs: 800,
+      isComplete: true,
+      completedAt: 1790000000000,
+      updatedAt: 1790000000000,
+    };
+
+    const whiteSummary = derivePlayerGameSummary(shared, 'white');
+    // Ply 1 was Book (takes priority over Best & excluded from Best count and accuracy!)
+    expect(whiteSummary.plies[0]?.classification).toBe('book');
+    expect(whiteSummary.plies[0]?.moveAccuracy).toBeNull();
+    expect(whiteSummary.moveCounts.book).toBe(1);
+    expect(whiteSummary.moveCounts.best).toBe(0);
+    // Ply 3 was in named book position but drop > 5 -> classified normally as Mistake, counted in accuracy
+    expect(whiteSummary.plies[2]?.classification).toBe('mistake');
+    expect(whiteSummary.moveCounts.mistake).toBe(1);
+    expect(whiteSummary.estimatedAccuracy).not.toBeNull();
+    expect(whiteSummary.estimatedAccuracy!).toBeLessThan(70);
+
+    // Black: Ply 2 was Book, Ply 4 lost Book status because Ply 3 broke the Book chain
+    const blackSummary = derivePlayerGameSummary(shared, 'black');
+    expect(blackSummary.plies[1]?.classification).toBe('book');
+    expect(blackSummary.plies[3]?.classification).not.toBe('book');
+    expect(blackSummary.moveCounts.book).toBe(1);
+    expect(blackSummary.moveCounts.best).toBe(1);
+    expect(blackSummary.estimatedAccuracy).toBeCloseTo(100, 1);
+  });
 });

@@ -206,6 +206,12 @@ export function HomeScreen({
               </span>
             )}
           </div>
+
+          {queueStatus.notice && (
+            <p className="home-subnote" role="alert" style={{ marginTop: '4px' }}>
+              {queueStatus.notice}
+            </p>
+          )}
         </div>
       )}
 

@@ -31,12 +31,13 @@ Username field, "Fetch games" button. Handle: user not found, no games, offline,
 
 ### Analyse (rows from top to bottom)
 1. Toolbar: flip board, sound, voice, show best move, show top 3 lines, depth.
-2. Commentary bubble with an Explain button.
+2. Commentary bubble with opening name and an Explain button.
 3. Advantage bar with the evaluation number.
 4. Board.
 5. Navigation: first, previous, play/pause, next, last, undo, back to game.
 
 - **Move badge:** appears on the top corner of the moved piece, with a different animation per type.
+- **Opening book:** bundled `lichess-org/chess-openings` dataset (`CC0-1.0`), loaded lazily on demand with no runtime external API calls, showing the opening name in Analyse.
 - **Best move:** arrow toggle.
 - **Top 3 lines:** hidden until requested.
 - **What-if mode:** drag or tap any legal move. The engine replies with evaluation, badge, sound and commentary. Undo steps back through what-if moves; "back to game" returns to the real game.
@@ -56,7 +57,7 @@ Username field, "Fetch games" button. Handle: user not found, no games, offline,
 Accuracy over time, results by color, most played openings, blunders by game phase.
 
 ### Settings
-Sound, voice, commentary, theme, analysis depth, clear data, About and credits.
+Sound, voice, commentary, theme, analysis depth, clear data, About and credits (including `lichess-org/chess-openings` CC0).
 
 ## Data
 - Profile: /pub/player/{username}
@@ -75,7 +76,8 @@ Drop = Win% before minus Win% after.
 
 | Type | Rule |
 |---|---|
-| Brilliant | Drop <= 2, gives up at least a minor piece in material that the opponent can really take, Win% before < 90, Win% after >= 45 |
+| Book | Standard starting position, position after move (4-part FEN: pieces, side, castling, en passant) is in `lichess-org/chess-openings`, every earlier move was Book, and Drop <= 5 |
+| Brilliant | Drop <= 2, newly offers at least a minor piece in material that the opponent can really take, Win% before < 90, Win% after >= 45 |
 | Great | Engine's top move, and second best is at least 10 points worse |
 | Best | Engine's top move |
 | Excellent | Drop <= 2 |
@@ -84,11 +86,11 @@ Drop = Win% before minus Win% after.
 | Mistake | Drop <= 20 |
 | Blunder | Drop > 20 |
 
-Check in the order shown. A forced move (only one legal) is Best.
+Check in the order shown. A forced move (only one legal) is Best (unless Book).
 
 ### Accuracy
-Per move: 103.1668 * exp(-0.04354 * drop) - 3.1669, limited to 0..100.
-Game accuracy: average of the arithmetic and harmonic means of the player's moves.
+Per move: 103.1668 * exp(-0.04354 * drop) - 3.1669, limited to 0..100. Book moves are excluded from accuracy and other move counts.
+Game accuracy: average of the arithmetic and harmonic means of the player's non-Book moves.
 All-time accuracy: mean of analysed game accuracies.
 Label it "estimated": it will differ from Chess.com's numbers.
 

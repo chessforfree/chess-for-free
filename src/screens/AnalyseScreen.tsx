@@ -17,6 +17,11 @@ import {
 import type { PlayerGameAnalysisSummary } from '../chess/classification';
 import type { ChessGameSummary } from '../chess/games';
 import {
+  getGameOpeningAtPly,
+  loadOpeningsBook,
+  type OpeningsBook,
+} from '../chess/openings';
+import {
   buildUciPositionCommand,
   clampPly,
   parseGameReplay,
@@ -92,11 +97,38 @@ export function AnalyseScreen({
   const [isTabHidden, setIsTabHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? document.hidden : false,
   );
+  const [openingsBook, setOpeningsBook] = useState<OpeningsBook | null>(null);
 
   const analysisCacheRef = useRef<Map<string, EngineAnalysis>>(new Map());
   const moveListRef = useRef<HTMLDivElement | null>(null);
 
   const replay = useMemo(() => parseGameReplay(pgn ?? ''), [pgn]);
+
+  // Lazy-load bundled openings dataset only when a standard game replay is needed
+  useEffect(() => {
+    if (
+      !game ||
+      isLoadingPgn ||
+      replay.initialFen !== null ||
+      replay.totalPlies === 0 ||
+      openingsBook
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void loadOpeningsBook()
+      .then((book) => {
+        if (!cancelled) {
+          setOpeningsBook(book);
+        }
+      })
+      .catch(() => {
+        // Gracefully degrade if openings asset cannot be read
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [game, isLoadingPgn, replay.initialFen, replay.totalPlies, openingsBook]);
 
   // Track tab visibility and stop live engine immediately when tab is hidden
   useEffect(() => {
@@ -319,6 +351,14 @@ export function AnalyseScreen({
       : null;
   const moveBadge = classifiedPly?.classification ?? null;
 
+  const openingInfo = useMemo(
+    () =>
+      openingsBook && replay.totalPlies > 0
+        ? getGameOpeningAtPly(replay, activePly.ply, openingsBook)
+        : null,
+    [openingsBook, replay, activePly.ply],
+  );
+
   const visibleAnalysis = resolveVisibleAnalysis({
     analysis: engineState.analysis,
     isPlaying,
@@ -488,10 +528,22 @@ export function AnalyseScreen({
             {moveBadge && <MoveBadge classification={moveBadge} size="inline" />}
             <span className="commentary-slot-text">{commentaryStatus}</span>
           </span>
-          {showGameClassifyProgress && (
-            <span className="analyse-ply-counter">
-              D12 {queueStatus.currentDonePositions}/{queueStatus.currentTotalPositions}
-            </span>
+          {(openingInfo || showGameClassifyProgress) && (
+            <div className="commentary-right">
+              {openingInfo && (
+                <span
+                  className="opening-name-pill"
+                  title={`${openingInfo.eco}: ${openingInfo.name}`}
+                >
+                  {openingInfo.eco} {openingInfo.name}
+                </span>
+              )}
+              {showGameClassifyProgress && (
+                <span className="analyse-ply-counter">
+                  D12 {queueStatus.currentDonePositions}/{queueStatus.currentTotalPositions}
+                </span>
+              )}
+            </div>
           )}
         </div>
 
