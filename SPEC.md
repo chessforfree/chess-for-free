@@ -34,9 +34,9 @@ Username field, "Fetch games" button. Handle: user not found, no games, offline,
 - Tapping a game opens our own Game Summary page first (no ads): who won and how, both players, accuracy and move-type counts for both White and Black, user's rating and change, live analysis progress while running, a funny line from our knight mascot, and a big "Review game" button that opens the board.
 
 ### Analyse (rows from top to bottom, no outer page scroll)
-1. Toolbar: flip board, sound, voice, show/hide best move, show top 3 lines, depth.
-2. Commentary bubble with opening name, Explain button, and non-truncated text.
-3. Advantage bar with non-overlapping evaluation number and depth readout.
+1. Toolbar: flip board, sound, voice, show/hide best move, show top 3 lines, max depth.
+2. Commentary bubble with opening name, Explain button, final result banner on the last real move, and non-truncated text (fixed height so the board never moves or shrinks).
+3. Advantage bar with non-overlapping evaluation number and max depth readout (`D<cur>/<max>`).
 4. Board (`>= 300px` wide at `360x670`) with legal-move dots and capture rings when a piece is touched/selected.
 5. Navigation: first, previous, play/pause, next, last, undo, back to game.
 
@@ -48,20 +48,26 @@ Username field, "Fetch games" button. Handle: user not found, no games, offline,
 - **Explain:** for Brilliant, Great, Mistake, Blunder and Best. Build the reason from real engine and board facts: material sacrificed, piece left hanging, fork, pin, missed mate, mate threat, the better move and its line (confirming tactical gains/losses via the engine line, and stating second-best margin for Great). If no clear reason is found, show the line and the evaluation change. Do not guess.
 - **Commentary:** short, genuinely funny, family-friendly jokes referencing what actually happened (piece, capture, check, castle, hanging piece, blunder), at least 20 lines per move type, no repeats within a game, and never truncated. Voice uses the browser's free SpeechSynthesis, waiting for `voiceschanged` on mobile.
 - **Sounds:** move, capture, castle, check, promotion, game end. Generate with Web Audio.
-- **Pieces:** an attractive original or openly licensed set (not Chess.com's), credited.
+- **Pieces:** openly licensed SVG sets (not Chess.com's): **Chessnut** (`Apache-2.0`, Alexis Luengas), **Merida** (`GPLv2+`, Armando Hernandez Marroquin), and **Cburnett** (`GPLv2+`, Colin M. L. Burnett), selectable with preview and credits.
 
 ### Animations
-- Check: the checked king shakes until the check is gone.
-- Win: the winning king does a triumph animation (crown, confetti).
-- Loss: the losing king tips over.
-- Draw: both kings nod.
-- Result banner: who won and how (checkmate, resignation, timeout, abandonment, stalemate, repetition, agreement, insufficient material, 50-move rule). Take this from the game data. Resignation and timeout show the same king animations.
+- Check: the checked king shakes until the check is safe (both real and What-if moves).
+- Win: the winning king does a triumph animation (crown, confetti), clearly visible for 1.5–2 seconds.
+- Loss: the losing king tips over (1.5–2 seconds).
+- Draw: both kings nod (1.5–2 seconds).
+- Played once on the final real move, with a Replay button. Resignation and timeout show the same king animations.
+- Result banner: who won and how (checkmate, resignation, timeout, abandonment, stalemate, repetition, agreement, insufficient material, 50-move rule) from game data, shown in the fixed commentary slot on the final move so the board never shrinks or moves, and never shown as the real result in What-if.
 
 ### Insights
-Accuracy over time, results by color, most played openings, blunders by game phase.
+- Computed strictly from completely analysed games only, showing "Based on X of Y analysed games" without re-loading PGNs on open (saving opening name and phase counts on each analysed game record, and backfilling older records once without re-running Stockfish).
+- Accuracy over time, results by color, most played openings, and blunders & mistakes by game phase.
+- **Game phase rules (evaluated on the board before each move, non-pawn non-king material Q=9, R=5, B=3, N=3):**
+  - **Endgame:** total non-pawn, non-king material `<= 20`, OR neither side has a queen and total non-pawn, non-king material `<= 26`.
+  - **Opening:** not Endgame, and either the move is classified as **Book** or `ply <= 16` with at least one queen on the board.
+  - **Middlegame:** all other moves between Opening and Endgame.
 
 ### Settings
-Sound, voice, commentary, theme, analysis depth, clear data, About and credits (including `lichess-org/chess-openings` CC0).
+Sound, voice, commentary, theme, piece set (with previews), max live analysis depth (stopping at ~5 seconds or max depth, whichever comes first; saved labels always use Depth 12), clear data (stops queue & engine first), About and credits (including piece sets, Stockfish GPL, and `lichess-org/chess-openings` CC0).
 
 ## Data
 - Profile: /pub/player/{username}
@@ -72,7 +78,7 @@ Sound, voice, commentary, theme, analysis depth, clear data, About and credits (
 ## Analysis
 - Engine: Stockfish lite, single-threaded WASM.
 - Background queue, newest first, with pause and progress. Analyse on opening a game if not done. Save results so no game is analysed twice.
-- Saved move labels and accuracy always use depth 12, MultiPV 3 (whether from the queue or Analyse). Live display in Analyse may search deeper (default depth 18) without changing saved labels.
+- Saved move labels and accuracy always use depth 12, MultiPV 3 (whether from the queue or Analyse). Live display in Analyse uses a configurable max depth (default max depth 18, ~5s limit) without changing saved labels.
 
 ### Move types (our own approximation)
 Win% = 50 + 50 * (2 / (1 + exp(-0.00368208 * centipawns)) - 1), from the mover's side. Mate = 100 or 0.

@@ -3,6 +3,7 @@ import {
   ANALYSIS_VERSION,
   SAVED_LABEL_DEPTH,
   buildPliesMetaFromReplay,
+  buildSavedGameInsightsMeta,
   type CachedGameAnalysisRecord,
   type StoredPlyMeta,
   type StoredPositionEval,
@@ -72,8 +73,8 @@ export interface CoordinatorContext {
 
 /**
  * Upgrades any cached analysis records whose stored analysisVersion is older than
- * `ANALYSIS_VERSION` by recalculating sacrifice & Book metadata directly from
- * their PGN without re-running Stockfish.
+ * `ANALYSIS_VERSION` by recalculating sacrifice, Book, opening, and phase metadata
+ * directly from their PGN without re-running Stockfish.
  * If a stale record's PGN cannot be loaded or parsed, deletes the stale record so
  * the game can be analysed cleanly later.
  */
@@ -125,13 +126,18 @@ export async function recalculateStaleAnalysisRecords(params: {
     }
 
     const updatedPliesMeta = buildPliesMetaFromReplay(replay, openingsBook);
-    const upgraded: CachedGameAnalysisRecord = {
+    const baseUpgraded: CachedGameAnalysisRecord = {
       ...rec,
       analysisVersion: ANALYSIS_VERSION,
       totalPlies: replay.totalPlies,
       isStandardStart: replay.initialFen === null,
       pliesMeta: updatedPliesMeta,
       updatedAt: nowMs,
+    };
+    const insightsMeta = buildSavedGameInsightsMeta(replay, baseUpgraded, openingsBook);
+    const upgraded: CachedGameAnalysisRecord = {
+      ...baseUpgraded,
+      insightsMeta,
     };
 
     await params.saveAnalysis(upgraded);
@@ -171,6 +177,7 @@ export class GameAnalysisCoordinator {
   private loopRunning = false;
   private loopGeneration = 0;
   private activeStepCanceller: (() => void) | null = null;
+  private activeSavePromise: Promise<void> | null = null;
   private schedulePending = false;
   private disposed = false;
 
@@ -278,6 +285,44 @@ export class GameAnalysisCoordinator {
     }
     this.updateModeStatus();
     this.requestSchedule();
+  }
+
+  /**
+   * Stops both the analysis queue and the Stockfish engine, clears queued games/analyses,
+   * and waits for any in-flight IndexedDB save to settle so nothing writes back after clearing.
+   */
+  async stopAndClearAll(): Promise<void> {
+    this.liveActive = false;
+    this.gamesNewestFirst = [];
+    this.analysesByUrl = new Map();
+    this.skippedUrlsThisSession.clear();
+    this.context = {
+      ...this.context,
+      openedGame: null,
+      openedGamePgn: null,
+    };
+    this.cancelBackgroundRun();
+    this.deps.engine.stop();
+
+    if (this.activeSavePromise) {
+      try {
+        await this.activeSavePromise;
+      } catch {
+        // Ignore save errors while shutting down
+      }
+    }
+
+    this.emitStatus({
+      mode: 'idle',
+      activeGameUrl: null,
+      activeOpponent: null,
+      currentDonePositions: 0,
+      currentTotalPositions: 0,
+      lastGameDurationMs: null,
+      averageGameDurationMs: null,
+      error: null,
+      notice: null,
+    });
   }
 
   dispose(): void {
@@ -549,7 +594,7 @@ export class GameAnalysisCoordinator {
 
     const buildRecord = (isComplete: boolean): CachedGameAnalysisRecord => {
       const nowMs = Date.now();
-      return {
+      const base: CachedGameAnalysisRecord = {
         url: game.url,
         analysisVersion: ANALYSIS_VERSION,
         depth: SAVED_LABEL_DEPTH,
@@ -562,12 +607,37 @@ export class GameAnalysisCoordinator {
         completedAt: isComplete ? nowMs : undefined,
         updatedAt: nowMs,
       };
+      if (!isComplete) {
+        return base;
+      }
+      return {
+        ...base,
+        insightsMeta: buildSavedGameInsightsMeta(replay, base, openingsBook),
+      };
+    };
+
+    const persistSafely = async (rec: CachedGameAnalysisRecord): Promise<boolean> => {
+      if (isStale()) {
+        return false;
+      }
+      this.analysesByUrl.set(game.url, rec);
+      const saveOp = this.deps.saveAnalysis(rec);
+      this.activeSavePromise = saveOp.then(
+        () => undefined,
+        () => undefined,
+      );
+      try {
+        await saveOp;
+      } finally {
+        this.activeSavePromise = null;
+      }
+      return !isStale();
     };
 
     if (countDone() >= totalPositions) {
       const doneRecord = buildRecord(true);
-      this.analysesByUrl.set(game.url, doneRecord);
-      await this.deps.saveAnalysis(doneRecord);
+      const stillValid = await persistSafely(doneRecord);
+      if (!stillValid) return 'preempted';
       this.deps.onRecordUpdated(doneRecord);
       this.recomputeDurationStats();
       return 'done';
@@ -643,13 +713,8 @@ export class GameAnalysisCoordinator {
 
       const isComplete = countDone() >= totalPositions;
       const partialOrDoneRecord = buildRecord(isComplete);
-      this.analysesByUrl.set(game.url, partialOrDoneRecord);
-      await this.deps.saveAnalysis(partialOrDoneRecord);
-      if (isStale()) {
-        this.deps.onRecordUpdated(partialOrDoneRecord);
-        if (isComplete) {
-          this.recomputeDurationStats();
-        }
+      const stillValid = await persistSafely(partialOrDoneRecord);
+      if (!stillValid) {
         return 'preempted';
       }
 

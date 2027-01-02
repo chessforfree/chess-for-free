@@ -33,7 +33,11 @@ import {
   pickCommentaryLine,
 } from '../chess/commentary';
 import { explainMove, isExplainableClassification } from '../chess/explain';
-import type { ChessGameSummary } from '../chess/games';
+import {
+  determineFinalKingAnimations,
+  resolveAnalyseResultBanner,
+  type ChessGameSummary,
+} from '../chess/games';
 import {
   getGameOpeningAtPly,
   loadOpeningsBook,
@@ -63,6 +67,7 @@ import {
 import { AdvantageBar } from '../components/AdvantageBar';
 import { ChessBoard } from '../components/ChessBoard';
 import { MoveBadge } from '../components/MoveBadge';
+import type { PieceSetId } from '../components/pieceAssets';
 import type {
   AnalysisCoordinatorStatus,
   GameAnalysisCoordinator,
@@ -78,6 +83,7 @@ import {
   resolveVisibleAnalysis,
   storedEvalToEngineAnalysis,
 } from '../state/analyseState';
+import type { AnalysisMaxDepthOption } from '../state/storage';
 
 interface AnalyseScreenProps {
   readonly game: ChessGameSummary | null;
@@ -86,6 +92,9 @@ interface AnalyseScreenProps {
   readonly pgnError: string | null;
   readonly soundEnabled: boolean;
   readonly voiceEnabled: boolean;
+  readonly commentaryEnabled: boolean;
+  readonly pieceSet: PieceSetId;
+  readonly defaultMaxDepth: AnalysisMaxDepthOption;
   readonly isActiveScreen: boolean;
   readonly coordinator: GameAnalysisCoordinator;
   readonly queueStatus: AnalysisCoordinatorStatus;
@@ -112,6 +121,9 @@ export function AnalyseScreen({
   pgnError,
   soundEnabled,
   voiceEnabled,
+  commentaryEnabled,
+  pieceSet,
+  defaultMaxDepth,
   isActiveScreen,
   coordinator,
   queueStatus,
@@ -130,12 +142,14 @@ export function AnalyseScreen({
   const [flipped, setFlipped] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [animatePieces, setAnimatePieces] = useState(false);
+  const [endAnimNonce, setEndAnimNonce] = useState(0);
+  const wasOnFinalRealPlyRef = useRef(false);
 
   // Best-move arrow is always shown after every move by default; toolbar toggles hiding it
   const [showBestMoveArrow, setShowBestMoveArrow] = useState(true);
   const [showTopLines, setShowTopLines] = useState(false);
   const [showMoveList, setShowMoveList] = useState(false);
-  const [targetDepth, setTargetDepth] = useState<number>(DEFAULT_DEPTH);
+  const [targetDepth, setTargetDepth] = useState<number>(defaultMaxDepth);
 
   // Phase 5: Manual What-if (no automatic engine replies), Explain drawer, Commentary & Voice
   const [whatIfBranch, setWhatIfBranch] = useState<WhatIfBranch | null>(null);
@@ -252,6 +266,10 @@ export function AnalyseScreen({
     }
   }, [voiceEnabled, isPlaying]);
 
+  useEffect(() => {
+    setTargetDepth(defaultMaxDepth);
+  }, [defaultMaxDepth]);
+
   // Reset ply, What-if branch, commentary history, Explain, and engine cache when game changes
   useEffect(() => {
     const startPly = clampPly(initialPly ?? 0, replay.totalPlies);
@@ -267,6 +285,8 @@ export function AnalyseScreen({
     setPendingPromotion(null);
     setExplainOpen(false);
     setShowMoveList(false);
+    wasOnFinalRealPlyRef.current = false;
+    setEndAnimNonce((prev) => prev + 1);
     usedLinesInGameRef.current = new Set();
     commentaryCacheRef.current = new Map();
     lastSpokenKeyRef.current = null;
@@ -974,24 +994,75 @@ export function AnalyseScreen({
   const commentaryMainText = useMemo(() => {
     if (activePly.terminalReason) {
       return activePly.san
-        ? `${activePly.terminalReason} (${activePly.san})${commentaryQuip ? ` — ${commentaryQuip}` : ''}`
+        ? `${activePly.terminalReason} (${activePly.san})${
+            commentaryEnabled && commentaryQuip ? ` — ${commentaryQuip}` : ''
+          }`
         : activePly.terminalReason;
     }
     if (!activePly.san) {
       return 'Tap or drag any piece to try What-if moves for both sides.';
     }
     const movePrefix = `${Math.ceil(activePly.ply / 2)}${activePly.ply % 2 === 1 ? '.' : '...'} ${activePly.san}`;
-    if (commentaryQuip) {
+    if (commentaryEnabled && commentaryQuip) {
       return `${movePrefix} — ${commentaryQuip}`;
     }
     return movePrefix;
-  }, [activePly.terminalReason, activePly.san, activePly.ply, commentaryQuip]);
+  }, [activePly.terminalReason, activePly.san, activePly.ply, commentaryEnabled, commentaryQuip]);
 
-  // Speak only the funny commentary for the latest move when Voice is enabled
+  const isFinalRealPly = Boolean(
+    game &&
+      !isWhatIf &&
+      !isLoadingPgn &&
+      !pgnError &&
+      replay.totalPlies > 0 &&
+      activePly.ply === replay.totalPlies,
+  );
+
+  useEffect(() => {
+    if (isFinalRealPly && !wasOnFinalRealPlyRef.current) {
+      setEndAnimNonce((prev) => prev + 1);
+    }
+    wasOnFinalRealPlyRef.current = isFinalRealPly;
+  }, [isFinalRealPly]);
+
+  const handleReplayEndAnimation = useCallback(() => {
+    unlockAudioOnUserTap();
+    setEndAnimNonce((prev) => prev + 1);
+    playChessSound('gameEnd', soundEnabled);
+  }, [soundEnabled]);
+
+  const kingEndAnimations = useMemo(
+    () =>
+      game
+        ? determineFinalKingAnimations({
+            gameOutcome: game.outcome,
+            playerColor: game.playerColor,
+            isFinalRealPly,
+            isWhatIf,
+          })
+        : { white: null, black: null },
+    [game, isFinalRealPly, isWhatIf],
+  );
+
+  const resultBanner = useMemo(
+    () =>
+      game
+        ? resolveAnalyseResultBanner({
+            game,
+            isFinalRealPly,
+            isWhatIf,
+            whatIfTerminalReason: isWhatIf ? activePly.terminalReason : null,
+          })
+        : null,
+    [game, isFinalRealPly, isWhatIf, activePly.terminalReason],
+  );
+
+  // Speak only the funny commentary for the latest move when Voice & Commentary are enabled
   useEffect(() => {
     if (
       !game ||
       !voiceEnabled ||
+      !commentaryEnabled ||
       !isActiveScreen ||
       isTabHidden ||
       isPlaying ||
@@ -1010,6 +1081,7 @@ export function AnalyseScreen({
   }, [
     game,
     voiceEnabled,
+    commentaryEnabled,
     isActiveScreen,
     isTabHidden,
     isPlaying,
@@ -1270,9 +1342,10 @@ export function AnalyseScreen({
               type="button"
               className="btn btn-secondary icon-btn-44 depth-btn"
               onClick={cycleDepth}
-              aria-label={`Analysis depth ${targetDepth}, tap to change`}
-              title="Cycle analysis depth"
+              aria-label={`Maximum live analysis depth ${targetDepth}, tap to change`}
+              title="Cycle maximum live analysis depth (~5s search limit)"
             >
+              <span className="depth-btn-sub">Max</span>
               <span>D{targetDepth}</span>
             </button>
           </div>
@@ -1298,11 +1371,24 @@ export function AnalyseScreen({
           </button>
         </div>
 
-        {/* 2. Full Non-Truncated Commentary Bubble + Opening + Explain */}
+        {/* 2. Fixed-Height Commentary Bubble + Result Banner on Final Move + Opening + Explain */}
         <div className="card commentary-slot" aria-label="Move commentary">
           <div className="commentary-top-row">
             {moveBadge && <MoveBadge classification={moveBadge} size="inline" />}
-            <span className="commentary-slot-text">{commentaryMainText}</span>
+            {resultBanner ? (
+              <span className="commentary-slot-text">
+                <strong
+                  className={`result-banner-inline outcome-${resultBanner.outcome}`}
+                >
+                  {resultBanner.headline}
+                </strong>
+                {resultBanner.isRealResult && commentaryEnabled && commentaryQuip
+                  ? ` — ${commentaryQuip}`
+                  : ''}
+              </span>
+            ) : (
+              <span className="commentary-slot-text">{commentaryMainText}</span>
+            )}
           </div>
 
           <div className="commentary-meta-bar">
@@ -1324,6 +1410,17 @@ export function AnalyseScreen({
               <span className="analyse-ply-counter">
                 D12 {queueStatus.currentDonePositions}/{queueStatus.currentTotalPositions}
               </span>
+            )}
+            {resultBanner?.isRealResult && (
+              <button
+                type="button"
+                className="btn btn-secondary explain-btn"
+                onClick={handleReplayEndAnimation}
+                title="Replay end-of-game king animation"
+              >
+                <RotateCcw size={12} />
+                <span>Replay</span>
+              </button>
             )}
             {canExplain && (
               <button
@@ -1413,8 +1510,11 @@ export function AnalyseScreen({
               ply={activePly}
               flipped={flipped}
               animatePieces={animatePieces}
+              pieceSet={pieceSet}
               bestMoveArrow={bestMoveArrow}
               moveBadge={moveBadge}
+              kingEndAnimations={kingEndAnimations}
+              kingEndAnimNonce={endAnimNonce}
               interactive={!isLoadingPgn && !pgnError && !activePly.isGameOver}
               selectedSquare={selectedSquare}
               legalTargets={legalTargets}

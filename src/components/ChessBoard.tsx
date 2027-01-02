@@ -1,18 +1,25 @@
 import { useRef, useState } from 'react';
 import type { Color, PieceSymbol, Square } from 'chess.js';
 import type { MoveClassification } from '../chess/classification';
+import type { FinalKingAnimations } from '../chess/games';
 import { squareToCoords, type ReplayPly } from '../chess/replay';
 import type { LegalTargetInfo } from '../chess/whatIf';
-import { publicAssetUrl } from '../utils/assets';
 import { MoveBadge } from './MoveBadge';
-import { CBURNETT_PIECE_URLS } from './pieceAssets';
+import {
+  DEFAULT_PIECE_SET,
+  getPieceImageUrl,
+  type PieceSetId,
+} from './pieceAssets';
 
 interface ChessBoardProps {
   readonly ply: ReplayPly;
   readonly flipped: boolean;
   readonly animatePieces: boolean;
+  readonly pieceSet?: PieceSetId;
   readonly bestMoveArrow?: { readonly from: Square; readonly to: Square } | null;
   readonly moveBadge?: MoveClassification | null;
+  readonly kingEndAnimations?: FinalKingAnimations;
+  readonly kingEndAnimNonce?: number;
   readonly interactive?: boolean;
   readonly selectedSquare?: Square | null;
   readonly legalTargets?: ReadonlyMap<Square, LegalTargetInfo>;
@@ -78,8 +85,11 @@ export function ChessBoard({
   ply,
   flipped,
   animatePieces,
+  pieceSet = DEFAULT_PIECE_SET,
   bestMoveArrow = null,
   moveBadge = null,
+  kingEndAnimations,
+  kingEndAnimNonce = 0,
   interactive = false,
   selectedSquare = null,
   legalTargets,
@@ -308,25 +318,75 @@ export function ChessBoard({
           const code = `${piece.color}${piece.type.toUpperCase()}`;
           const isMovedPiece = Boolean(moveBadge && ply.to && piece.square === ply.to);
           const isDraggingThis = dragVisual?.pieceId === piece.id;
+          const endAnim =
+            piece.type === 'k'
+              ? ((piece.color === 'w'
+                  ? kingEndAnimations?.white
+                  : kingEndAnimations?.black) ?? null)
+              : null;
+          const isCheckShake = Boolean(
+            piece.type === 'k' &&
+              ply.checkedKingSquare === piece.square &&
+              !ply.isCheckmate &&
+              !endAnim,
+          );
+          const innerClasses = [
+            'board-piece-anim-inner',
+            isCheckShake ? 'king-anim-check' : '',
+            endAnim === 'triumph' ? 'king-anim-triumph' : '',
+            endAnim === 'fall' ? 'king-anim-fall' : '',
+            endAnim === 'nod' ? 'king-anim-nod' : '',
+          ]
+            .filter(Boolean)
+            .join(' ');
+          const animInnerKey = endAnim ? `end-${endAnim}-${kingEndAnimNonce}` : 'steady';
+
           return (
             <div
               key={piece.id}
               data-piece-id={piece.id}
               data-square={piece.square}
+              data-king-anim={endAnim ?? (isCheckShake ? 'check' : undefined)}
               className={`board-piece${animatePieces ? ' animate' : ''}${isDraggingThis ? ' dragging-origin' : ''}`}
               style={{
                 transform: `translate3d(${col * 100}%, ${row * 100}%, 0)`,
               }}
             >
-              <img
-                src={
-                  CBURNETT_PIECE_URLS[code] ??
-                  publicAssetUrl(`pieces/cburnett/${code}.svg`)
-                }
-                alt={`${piece.color === 'w' ? 'White' : 'Black'} ${piece.type}`}
-                className="board-piece-img"
-                draggable={false}
-              />
+              <div key={animInnerKey} className={innerClasses}>
+                <img
+                  src={getPieceImageUrl(pieceSet, code)}
+                  alt={`${piece.color === 'w' ? 'White' : 'Black'} ${piece.type}`}
+                  className="board-piece-img"
+                  draggable={false}
+                />
+                {endAnim === 'triumph' && (
+                  <>
+                    <svg
+                      className="king-crown-badge"
+                      viewBox="0 0 24 18"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M2 15L4 4L9 9L12 2L15 9L20 4L22 15Z"
+                        fill="#fbbf24"
+                        stroke="#92400e"
+                        strokeWidth="1.5"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    <div className="king-confetti-burst" aria-hidden="true">
+                      <span className="confetti-piece c0" />
+                      <span className="confetti-piece c1" />
+                      <span className="confetti-piece c2" />
+                      <span className="confetti-piece c3" />
+                      <span className="confetti-piece c4" />
+                      <span className="confetti-piece c5" />
+                      <span className="confetti-piece c6" />
+                      <span className="confetti-piece c7" />
+                    </div>
+                  </>
+                )}
+              </div>
               {isMovedPiece && moveBadge && !isDraggingThis && (
                 <MoveBadge
                   classification={moveBadge}
@@ -374,10 +434,7 @@ export function ChessBoard({
           }}
         >
           <img
-            src={
-              CBURNETT_PIECE_URLS[dragVisual.code] ??
-              publicAssetUrl(`pieces/cburnett/${dragVisual.code}.svg`)
-            }
+            src={getPieceImageUrl(pieceSet, dragVisual.code)}
             alt=""
             className="board-piece-img"
             draggable={false}
@@ -435,10 +492,7 @@ export function ChessBoard({
                   onClick={() => onSelectPromotion?.(sym)}
                 >
                   <img
-                    src={
-                      CBURNETT_PIECE_URLS[code] ??
-                      publicAssetUrl(`pieces/cburnett/${code}.svg`)
-                    }
+                    src={getPieceImageUrl(pieceSet, code)}
                     alt={sym}
                     className="promotion-piece-img"
                   />

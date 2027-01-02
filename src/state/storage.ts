@@ -1,6 +1,11 @@
+import { DEFAULT_PIECE_SET, type PieceSetId } from '../components/pieceAssets';
 import { extractDisplayUsername, normalizeUsername } from '../chess/games';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
+export type AnalysisMaxDepthOption = 12 | 15 | 18 | 20;
+
+export const ANALYSIS_DEPTH_OPTIONS: readonly AnalysisMaxDepthOption[] = [12, 15, 18, 20];
+export const DEFAULT_ANALYSIS_MAX_DEPTH: AnalysisMaxDepthOption = 18;
 
 export interface SavedAccount {
   readonly username: string;
@@ -153,6 +158,9 @@ export function resolveEffectiveTheme(pref: ThemePreference): 'light' | 'dark' {
 
 const QUEUE_PAUSED_KEY = 'cff_queue_paused';
 const VOICE_KEY = 'cff_voice_enabled';
+const COMMENTARY_KEY = 'cff_commentary_enabled';
+const PIECE_SET_KEY = 'cff_piece_set';
+const MAX_DEPTH_KEY = 'cff_default_max_depth';
 
 export function loadSoundPreference(): boolean {
   const storage = safeGetStorage();
@@ -176,6 +184,44 @@ export function loadVoicePreference(): boolean {
 export function saveVoicePreference(enabled: boolean): void {
   const storage = safeGetStorage();
   storage?.setItem(VOICE_KEY, enabled ? 'true' : 'false');
+}
+
+export function loadCommentaryPreference(): boolean {
+  const storage = safeGetStorage();
+  return storage?.getItem(COMMENTARY_KEY) !== 'false';
+}
+
+export function saveCommentaryPreference(enabled: boolean): void {
+  const storage = safeGetStorage();
+  storage?.setItem(COMMENTARY_KEY, enabled ? 'true' : 'false');
+}
+
+export function loadPieceSetPreference(): PieceSetId {
+  const storage = safeGetStorage();
+  const raw = storage?.getItem(PIECE_SET_KEY);
+  if (raw === 'chessnut' || raw === 'merida' || raw === 'cburnett') {
+    return raw;
+  }
+  return DEFAULT_PIECE_SET;
+}
+
+export function savePieceSetPreference(pieceSet: PieceSetId): void {
+  const storage = safeGetStorage();
+  storage?.setItem(PIECE_SET_KEY, pieceSet);
+}
+
+export function loadDefaultMaxDepthPreference(): AnalysisMaxDepthOption {
+  const storage = safeGetStorage();
+  const raw = Number(storage?.getItem(MAX_DEPTH_KEY));
+  if (raw === 12 || raw === 15 || raw === 18 || raw === 20) {
+    return raw;
+  }
+  return DEFAULT_ANALYSIS_MAX_DEPTH;
+}
+
+export function saveDefaultMaxDepthPreference(depth: AnalysisMaxDepthOption): void {
+  const storage = safeGetStorage();
+  storage?.setItem(MAX_DEPTH_KEY, String(depth));
 }
 
 export function loadQueuePausedPreference(): boolean {

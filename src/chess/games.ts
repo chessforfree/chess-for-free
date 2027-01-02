@@ -88,6 +88,124 @@ const RESULT_CODE_REASONS: Readonly<Record<string, string>> = {
   timevsinsufficient: 'Timeout vs insufficient material',
 };
 
+const RESULT_BANNER_PHRASES: Readonly<Record<string, string>> = {
+  checkmated: 'by checkmate',
+  timeout: 'by timeout',
+  resigned: 'by resignation',
+  lose: '',
+  abandoned: 'by abandonment',
+  agreed: 'by agreement',
+  repetition: 'by repetition',
+  stalemate: 'by stalemate',
+  insufficient: 'by insufficient material',
+  '50move': 'by 50-move rule',
+  timevsinsufficient: 'by timeout vs insufficient material',
+};
+
+export type KingEndAnimation = 'triumph' | 'fall' | 'nod' | null;
+
+export interface FinalKingAnimations {
+  readonly white: KingEndAnimation;
+  readonly black: KingEndAnimation;
+}
+
+export interface GameResultBannerInfo {
+  readonly headline: string;
+  readonly outcome: GameOutcome | 'whatif_terminal';
+  readonly isRealResult: boolean;
+}
+
+export function formatFullResultBanner(game: ChessGameSummary): string {
+  const whiteName =
+    game.playerColor === 'white' ? game.playerUsername : game.opponentUsername;
+  const blackName =
+    game.playerColor === 'black' ? game.playerUsername : game.opponentUsername;
+
+  const whiteWon =
+    (game.playerColor === 'white' && game.outcome === 'win') ||
+    (game.playerColor === 'black' && game.outcome === 'loss');
+  const blackWon =
+    (game.playerColor === 'black' && game.outcome === 'win') ||
+    (game.playerColor === 'white' && game.outcome === 'loss');
+
+  if (whiteWon) {
+    const reason = RESULT_BANNER_PHRASES[game.blackResult.trim().toLowerCase()];
+    return reason
+      ? `${whiteName} (White) won ${reason}`
+      : `${whiteName} (White) won`;
+  }
+
+  if (blackWon) {
+    const reason = RESULT_BANNER_PHRASES[game.whiteResult.trim().toLowerCase()];
+    return reason
+      ? `${blackName} (Black) won ${reason}`
+      : `${blackName} (Black) won`;
+  }
+
+  if (game.outcome === 'draw') {
+    const pReason = RESULT_BANNER_PHRASES[game.playerResultCode.trim().toLowerCase()];
+    const oReason = RESULT_BANNER_PHRASES[game.opponentResultCode.trim().toLowerCase()];
+    const reason = pReason || oReason;
+    return reason ? `Draw ${reason}` : 'Draw';
+  }
+
+  return game.resultDetail || 'Game ended';
+}
+
+export function determineFinalKingAnimations(params: {
+  readonly gameOutcome: GameOutcome | 'unknown';
+  readonly playerColor: 'white' | 'black';
+  readonly isFinalRealPly: boolean;
+  readonly isWhatIf: boolean;
+}): FinalKingAnimations {
+  if (params.isWhatIf || !params.isFinalRealPly) {
+    return { white: null, black: null };
+  }
+  if (params.gameOutcome === 'draw') {
+    return { white: 'nod', black: 'nod' };
+  }
+  const whiteWon =
+    (params.playerColor === 'white' && params.gameOutcome === 'win') ||
+    (params.playerColor === 'black' && params.gameOutcome === 'loss');
+  const blackWon =
+    (params.playerColor === 'black' && params.gameOutcome === 'win') ||
+    (params.playerColor === 'white' && params.gameOutcome === 'loss');
+
+  if (whiteWon) {
+    return { white: 'triumph', black: 'fall' };
+  }
+  if (blackWon) {
+    return { white: 'fall', black: 'triumph' };
+  }
+  return { white: null, black: null };
+}
+
+export function resolveAnalyseResultBanner(params: {
+  readonly game: ChessGameSummary;
+  readonly isFinalRealPly: boolean;
+  readonly isWhatIf: boolean;
+  readonly whatIfTerminalReason: string | null;
+}): GameResultBannerInfo | null {
+  if (params.isWhatIf) {
+    if (params.whatIfTerminalReason) {
+      return {
+        headline: `What-if · ${params.whatIfTerminalReason}`,
+        outcome: 'whatif_terminal',
+        isRealResult: false,
+      };
+    }
+    return null;
+  }
+  if (!params.isFinalRealPly) {
+    return null;
+  }
+  return {
+    headline: formatFullResultBanner(params.game),
+    outcome: params.game.outcome === 'unknown' ? 'draw' : params.game.outcome,
+    isRealResult: true,
+  };
+}
+
 export function normalizeUsername(raw: string): string {
   return raw.trim().toLowerCase();
 }

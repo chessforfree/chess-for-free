@@ -596,5 +596,79 @@ describe('GameAnalysisCoordinator', () => {
 
     coord.dispose();
   });
+
+  it('backfills opening and phase counts on older cached records without re-running Stockfish and stops cleanly on Clear saved data', async () => {
+    const pgn = '1. e4 e5 2. Nf3 Nc6 *';
+    const staleRec: CachedGameAnalysisRecord = {
+      url: 'https://www.chess.com/game/live/old-v2',
+      analysisVersion: 2,
+      depth: 12,
+      totalPlies: 4,
+      isStandardStart: true,
+      positions: {
+        0: { ply: 0, depth: 12, score: { type: 'cp', value: 20 }, bestMoveUci: 'e2e4', topMoves: [], timedOut: false, terminalOutcome: null },
+        1: { ply: 1, depth: 12, score: { type: 'cp', value: 15 }, bestMoveUci: 'e7e5', topMoves: [], timedOut: false, terminalOutcome: null },
+        2: { ply: 2, depth: 12, score: { type: 'cp', value: 25 }, bestMoveUci: 'g1f3', topMoves: [], timedOut: false, terminalOutcome: null },
+        3: { ply: 3, depth: 12, score: { type: 'cp', value: 20 }, bestMoveUci: 'b8c6', topMoves: [], timedOut: false, terminalOutcome: null },
+        4: { ply: 4, depth: 12, score: { type: 'cp', value: 30 }, bestMoveUci: null, topMoves: [], timedOut: false, terminalOutcome: null },
+      },
+      pliesMeta: {},
+      activeElapsedMs: 500,
+      isComplete: true,
+      completedAt: 1000,
+      updatedAt: 1000,
+    };
+
+    const e4Fen = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1';
+    const book = createOpeningsBook({ [e4Fen]: "B00|King's Pawn" });
+    const upgradedMap = await recalculateStaleAnalysisRecords({
+      records: [staleRec],
+      loadPgn: async () => pgn,
+      loadOpenings: async () => book,
+      saveAnalysis: async () => undefined,
+      deleteAnalysis: async () => undefined,
+      nowMs: 2000,
+    });
+
+    const upgraded = upgradedMap.get(staleRec.url)!;
+    expect(upgraded.analysisVersion).toBe(ANALYSIS_VERSION);
+    expect(upgraded.insightsMeta?.opening).toEqual({ eco: 'B00', name: "King's Pawn" });
+    expect(upgraded.insightsMeta?.whitePhases.opening.moves).toBe(2);
+    expect(upgraded.insightsMeta?.blackPhases.opening.moves).toBe(2);
+
+    // Stop & clear test: clearing while engine is mid-search prevents any subsequent writeback
+    const engine = new MockCoordinatorEngine();
+    const saveAnalysis = vi.fn(async () => undefined);
+    const coord = new GameAnalysisCoordinator({
+      engine,
+      loadPgn: async () => pgn,
+      loadOpenings: async () => book,
+      saveAnalysis,
+      onRecordUpdated: () => undefined,
+      onStatusChanged: () => undefined,
+    });
+
+    const g1 = makeGame('https://www.chess.com/game/live/c1', 1000);
+    coord.setGamesAndAnalyses([g1], new Map());
+    await vi.waitFor(() => expect(engine.requests).toHaveLength(1));
+
+    await coord.stopAndClearAll();
+    const savesAfterClear = saveAnalysis.mock.calls.length;
+    expect(engine.stoppedCount).toBeGreaterThanOrEqual(1);
+
+    // Simulate late engine completion firing after stopAndClearAll
+    engine.requests[0]!.onComplete({
+      depth: 12,
+      lines: [],
+      bestMoveUci: null,
+      bestMoveFrom: null,
+      bestMoveTo: null,
+      isFinal: true,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(saveAnalysis.mock.calls.length).toBe(savesAfterClear);
+
+    coord.dispose();
+  });
 });
 

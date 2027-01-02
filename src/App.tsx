@@ -52,6 +52,9 @@ import { createLatestPgnLoader } from './state/pgnLoader';
 import {
   clearAllSavedData,
   loadActiveUsername,
+  loadCommentaryPreference,
+  loadDefaultMaxDepthPreference,
+  loadPieceSetPreference,
   loadQueuePausedPreference,
   loadSavedAccounts,
   loadSoundPreference,
@@ -61,14 +64,19 @@ import {
   resolveDisplayUsername,
   resolveEffectiveTheme,
   saveActiveUsername,
+  saveCommentaryPreference,
+  saveDefaultMaxDepthPreference,
+  savePieceSetPreference,
   saveQueuePausedPreference,
   saveSoundPreference,
   saveThemePreference,
   saveVoicePreference,
   upsertSavedAccount,
+  type AnalysisMaxDepthOption,
   type SavedAccount,
   type ThemePreference,
 } from './state/storage';
+import type { PieceSetId } from './components/pieceAssets';
 import { BottomBar, type NavTab } from './components/BottomBar';
 import { Footer } from './components/Footer';
 import { Header } from './components/Header';
@@ -76,7 +84,7 @@ import { AnalyseScreen } from './screens/AnalyseScreen';
 import { GameSummaryScreen } from './screens/GameSummaryScreen';
 import { GamesScreen } from './screens/GamesScreen';
 import { HomeScreen } from './screens/HomeScreen';
-import { PlaceholderScreen } from './screens/PlaceholderScreen';
+import { InsightsScreen } from './screens/InsightsScreen';
 import { SettingsScreen } from './screens/SettingsScreen';
 import { StartScreen } from './screens/StartScreen';
 
@@ -107,6 +115,15 @@ export function App() {
   );
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() =>
     loadVoicePreference(),
+  );
+  const [commentaryEnabled, setCommentaryEnabled] = useState<boolean>(() =>
+    loadCommentaryPreference(),
+  );
+  const [pieceSet, setPieceSet] = useState<PieceSetId>(() =>
+    loadPieceSetPreference(),
+  );
+  const [defaultMaxDepth, setDefaultMaxDepth] = useState<AnalysisMaxDepthOption>(
+    () => loadDefaultMaxDepthPreference(),
   );
   const [queuePaused, setQueuePaused] = useState<boolean>(() =>
     loadQueuePausedPreference(),
@@ -724,6 +741,24 @@ export function App() {
     });
   };
 
+  const handleToggleCommentary = () => {
+    setCommentaryEnabled((prev) => {
+      const next = !prev;
+      saveCommentaryPreference(next);
+      return next;
+    });
+  };
+
+  const handleChangePieceSet = (nextSet: PieceSetId) => {
+    setPieceSet(nextSet);
+    savePieceSetPreference(nextSet);
+  };
+
+  const handleChangeDefaultMaxDepth = (nextDepth: AnalysisMaxDepthOption) => {
+    setDefaultMaxDepth(nextDepth);
+    saveDefaultMaxDepthPreference(nextDepth);
+  };
+
   const handleToggleQueuePause = () => {
     setQueuePaused((prev) => {
       const next = !prev;
@@ -753,7 +788,6 @@ export function App() {
   const handleLogout = async (deleteCurrentAccountData: boolean) => {
     abortControllerRef.current?.abort();
     pgnLoaderRef.current.cancelPending();
-    coordinatorRef.current?.clearLivePosition(true);
     setShowLogoutPrompt(false);
     setIsLoading(false);
     setRetryingMonthUrl(null);
@@ -762,6 +796,7 @@ export function App() {
     setIsOfflineError(false);
 
     if (deleteCurrentAccountData && activeUsername) {
+      await coordinatorRef.current?.stopAndClearAll();
       const remaining = removeSavedAccount(activeUsername);
       setSavedAccounts(remaining);
       await clearPlayerCache(activeUsername);
@@ -771,8 +806,10 @@ export function App() {
         for (const r of refreshed.value) nextMap.set(r.url, r);
         analysesByUrlRef.current = nextMap;
         setAnalysesByUrl(nextMap);
+        coordinatorRef.current?.setGamesAndAnalyses([], nextMap);
       }
     } else {
+      coordinatorRef.current?.clearLivePosition(true);
       saveActiveUsername(null);
     }
 
@@ -782,13 +819,15 @@ export function App() {
   const handleClearSavedData = async () => {
     abortControllerRef.current?.abort();
     pgnLoaderRef.current.cancelPending();
-    coordinatorRef.current?.clearLivePosition(true);
     setShowLogoutPrompt(false);
     setIsLoading(false);
     setRetryingMonthUrl(null);
     setStatusMessage(null);
     setErrorMessage(null);
     setIsOfflineError(false);
+
+    // Stop queue & engine FIRST so nothing writes back after IndexedDB wipe
+    await coordinatorRef.current?.stopAndClearAll();
 
     clearAllSavedData();
     setSavedAccounts([]);
@@ -888,6 +927,9 @@ export function App() {
             pgnError={analyseState.pgnError}
             soundEnabled={soundEnabled}
             voiceEnabled={voiceEnabled}
+            commentaryEnabled={commentaryEnabled}
+            pieceSet={pieceSet}
+            defaultMaxDepth={defaultMaxDepth}
             isActiveScreen={isBoardViewActive}
             coordinator={coordinatorRef.current!}
             queueStatus={queueStatus}
@@ -935,11 +977,18 @@ export function App() {
         );
       case 'insights':
         return (
-          <PlaceholderScreen
-            title="Insights"
-            description="Accuracy trends, color breakdown, openings, and phase stats will appear here in Phase 6."
-            actionLabel="Back to Games"
-            onAction={() => setActiveTab('games')}
+          <InsightsScreen
+            activeUsername={activeUsername}
+            displayUsername={displayUsername}
+            games={games}
+            summariesByUrl={summariesByUrl}
+            analysesByUrl={analysesByUrl}
+            queueStatus={queueStatus}
+            onGoToGames={() => setActiveTab('games')}
+            onGoToStart={() => {
+              setErrorMessage(null);
+              setShowStartScreen(true);
+            }}
           />
         );
       case 'settings':
@@ -947,11 +996,17 @@ export function App() {
           <SettingsScreen
             themePreference={themePreference}
             onChangeTheme={handleChangeTheme}
+            pieceSet={pieceSet}
+            onChangePieceSet={handleChangePieceSet}
             soundEnabled={soundEnabled}
             onToggleSound={handleToggleSound}
             voiceEnabled={voiceEnabled}
             onToggleVoice={handleToggleVoice}
-            onClearData={() => void handleClearSavedData()}
+            commentaryEnabled={commentaryEnabled}
+            onToggleCommentary={handleToggleCommentary}
+            defaultMaxDepth={defaultMaxDepth}
+            onChangeDefaultMaxDepth={handleChangeDefaultMaxDepth}
+            onClearData={() => handleClearSavedData()}
             hasSavedData={Boolean(activeUsername || savedAccounts.length > 0)}
           />
         );

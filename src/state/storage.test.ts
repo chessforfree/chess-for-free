@@ -13,10 +13,16 @@ import {
 import {
   clearAllSavedData,
   loadActiveUsername,
+  loadCommentaryPreference,
+  loadDefaultMaxDepthPreference,
+  loadPieceSetPreference,
   loadSavedAccounts,
   removeSavedAccount,
   resolveDisplayUsername,
   saveActiveUsername,
+  saveCommentaryPreference,
+  saveDefaultMaxDepthPreference,
+  savePieceSetPreference,
   upsertSavedAccount,
 } from './storage';
 
@@ -172,5 +178,19 @@ describe('per-account deletion vs Clear saved data', () => {
     const cached = await getCachedProfile('razkkkk');
     expect(cached.ok).toBe(true);
     expect(cached.value?.username).toBe('Razkkkk');
+  });
+
+  it('persists commentary, piece set, and max depth settings cleanly', () => {
+    expect(loadCommentaryPreference()).toBe(true);
+    expect(loadPieceSetPreference()).toBe('chessnut');
+    expect(loadDefaultMaxDepthPreference()).toBe(18);
+
+    saveCommentaryPreference(false);
+    savePieceSetPreference('merida');
+    saveDefaultMaxDepthPreference(20);
+
+    expect(loadCommentaryPreference()).toBe(false);
+    expect(loadPieceSetPreference()).toBe('merida');
+    expect(loadDefaultMaxDepthPreference()).toBe(20);
   });
 });

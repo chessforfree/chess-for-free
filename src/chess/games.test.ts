@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   CHESSCOM_RESULT_OUTCOMES,
+  determineFinalKingAnimations,
   extractArchiveLabel,
   extractDisplayUsername,
+  formatFullResultBanner,
   formatTimeControl,
   mapResultCodeToOutcome,
   mergeAndSortGames,
   normalizeArchiveGames,
   normalizeUsername,
+  resolveAnalyseResultBanner,
   validateUsername,
   type ChessComRawGame,
   type GameOutcome,
@@ -185,5 +188,137 @@ describe('formatTimeControl & extractArchiveLabel', () => {
     expect(
       extractArchiveLabel('https://api.chess.com/pub/player/hikaru/games/2026/12'),
     ).toBe('2026-12');
+  });
+});
+
+describe('formatFullResultBanner, determineFinalKingAnimations & resolveAnalyseResultBanner', () => {
+  it('formats every standard result reason (checkmate, resignation, timeout, abandonment, draws)', () => {
+    const cases: Array<{
+      readonly whiteResult: string;
+      readonly blackResult: string;
+      readonly expected: string;
+    }> = [
+      { whiteResult: 'win', blackResult: 'checkmated', expected: 'hikaru (White) won by checkmate' },
+      { whiteResult: 'win', blackResult: 'resigned', expected: 'hikaru (White) won by resignation' },
+      { whiteResult: 'win', blackResult: 'timeout', expected: 'hikaru (White) won by timeout' },
+      { whiteResult: 'abandoned', blackResult: 'win', expected: 'opponent (Black) won by abandonment' },
+      { whiteResult: 'stalemate', blackResult: 'stalemate', expected: 'Draw by stalemate' },
+      { whiteResult: 'repetition', blackResult: 'repetition', expected: 'Draw by repetition' },
+      { whiteResult: 'agreed', blackResult: 'agreed', expected: 'Draw by agreement' },
+      { whiteResult: 'insufficient', blackResult: 'insufficient', expected: 'Draw by insufficient material' },
+      { whiteResult: '50move', blackResult: '50move', expected: 'Draw by 50-move rule' },
+      {
+        whiteResult: 'timevsinsufficient',
+        blackResult: 'timevsinsufficient',
+        expected: 'Draw by timeout vs insufficient material',
+      },
+    ];
+
+    for (const c of cases) {
+      const [summary] = normalizeArchiveGames(
+        [
+          makeRawGame({
+            white: { username: 'hikaru', rating: 2800, result: c.whiteResult },
+            black: { username: 'opponent', rating: 2700, result: c.blackResult },
+          }),
+        ],
+        'hikaru',
+      );
+      expect(summary).toBeDefined();
+      expect(formatFullResultBanner(summary!)).toBe(c.expected);
+    }
+  });
+
+  it('activates win/loss/draw king animations only on the final real ply and never in What-if mode', () => {
+    expect(
+      determineFinalKingAnimations({
+        gameOutcome: 'win',
+        playerColor: 'white',
+        isFinalRealPly: true,
+        isWhatIf: false,
+      }),
+    ).toEqual({ white: 'triumph', black: 'fall' });
+
+    expect(
+      determineFinalKingAnimations({
+        gameOutcome: 'loss',
+        playerColor: 'white',
+        isFinalRealPly: true,
+        isWhatIf: false,
+      }),
+    ).toEqual({ white: 'fall', black: 'triumph' });
+
+    expect(
+      determineFinalKingAnimations({
+        gameOutcome: 'draw',
+        playerColor: 'black',
+        isFinalRealPly: true,
+        isWhatIf: false,
+      }),
+    ).toEqual({ white: 'nod', black: 'nod' });
+
+    expect(
+      determineFinalKingAnimations({
+        gameOutcome: 'win',
+        playerColor: 'white',
+        isFinalRealPly: false,
+        isWhatIf: false,
+      }),
+    ).toEqual({ white: null, black: null });
+
+    expect(
+      determineFinalKingAnimations({
+        gameOutcome: 'win',
+        playerColor: 'white',
+        isFinalRealPly: true,
+        isWhatIf: true,
+      }),
+    ).toEqual({ white: null, black: null });
+  });
+
+  it('never displays the real game result banner while in What-if mode', () => {
+    const [summary] = normalizeArchiveGames(
+      [
+        makeRawGame({
+          white: { username: 'hikaru', rating: 2800, result: 'win' },
+          black: { username: 'opponent', rating: 2700, result: 'resigned' },
+        }),
+      ],
+      'hikaru',
+    );
+    expect(
+      resolveAnalyseResultBanner({
+        game: summary!,
+        isFinalRealPly: true,
+        isWhatIf: false,
+        whatIfTerminalReason: null,
+      }),
+    ).toEqual({
+      headline: 'hikaru (White) won by resignation',
+      outcome: 'win',
+      isRealResult: true,
+    });
+
+    expect(
+      resolveAnalyseResultBanner({
+        game: summary!,
+        isFinalRealPly: true,
+        isWhatIf: true,
+        whatIfTerminalReason: null,
+      }),
+    ).toBeNull();
+
+    expect(
+      resolveAnalyseResultBanner({
+        game: summary!,
+        isFinalRealPly: true,
+        isWhatIf: true,
+        whatIfTerminalReason: 'Checkmate',
+      }),
+    ).toEqual({
+      headline: 'What-if · Checkmate',
+      outcome: 'whatif_terminal',
+      isRealResult: false,
+    });
   });
 });

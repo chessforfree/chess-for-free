@@ -34,7 +34,9 @@ export function AdvantageBar({
   } else if (engineError) {
     detailText = 'Engine unavailable';
   } else if (depth > 0) {
-    detailText = isAnalyzing ? `D${depth}/${targetDepth}` : `D${depth}`;
+    detailText = isAnalyzing
+      ? `D${depth}/max ${targetDepth}`
+      : `D${depth} (max ${targetDepth})`;
   } else if (isAnalyzing) {
     detailText = 'Analysing…';
   }
@@ -60,7 +62,10 @@ export function AdvantageBar({
       </div>
 
       {detailText && (
-        <span className="advantage-depth-chip" title="Engine search depth or game result">
+        <span
+          className="advantage-depth-chip"
+          title="Reached search depth vs maximum depth (searches also stop around 5s)"
+        >
           {detailText}
         </span>
       )}

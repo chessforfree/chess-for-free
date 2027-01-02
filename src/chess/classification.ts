@@ -1,9 +1,9 @@
 import { Chess, type Color, type PieceSymbol, type Square } from 'chess.js';
-import type { OpeningsBook } from './openings';
-import type { GameReplay, TerminalOutcome } from './replay';
+import { getGameOpeningAtPly, type OpeningInfo, type OpeningsBook } from './openings';
+import type { BoardPiece, GameReplay, TerminalOutcome } from './replay';
 import type { EngineScore } from './uci';
 
-export const ANALYSIS_VERSION = 2;
+export const ANALYSIS_VERSION = 3;
 export const SAVED_LABEL_DEPTH = 12;
 
 export type MoveClassification =
@@ -18,6 +18,22 @@ export type MoveClassification =
   | 'blunder';
 
 export type MoveTypeCounts = Readonly<Record<MoveClassification, number>>;
+
+export type GamePhase = 'opening' | 'middlegame' | 'endgame';
+
+export interface PhaseErrorCounts {
+  readonly moves: number;
+  readonly blunders: number;
+  readonly mistakes: number;
+}
+
+export type PhaseCountsByPhase = Readonly<Record<GamePhase, PhaseErrorCounts>>;
+
+export interface SavedGameInsightsMeta {
+  readonly opening: OpeningInfo | null;
+  readonly whitePhases: PhaseCountsByPhase;
+  readonly blackPhases: PhaseCountsByPhase;
+}
 
 export interface EvaluatedMoveTopLine {
   readonly uci: string;
@@ -56,6 +72,8 @@ export interface CachedGameAnalysisRecord {
   readonly positions: Readonly<Record<number, StoredPositionEval>>;
   /** Half-move metadata keyed by ply (1..totalPlies). */
   readonly pliesMeta: Readonly<Record<number, StoredPlyMeta>>;
+  /** Saved opening & phase blunder/mistake breakdown so Insights never re-reads PGNs. */
+  readonly insightsMeta?: SavedGameInsightsMeta;
   readonly activeElapsedMs: number;
   readonly isComplete: boolean;
   readonly completedAt?: number;
@@ -645,5 +663,90 @@ export function derivePlayerGameSummary(
     plies: classifiedPlies,
     activeElapsedMs: record.activeElapsedMs,
     completedAt: record.completedAt,
+  };
+}
+
+export function createEmptyPhaseCounts(): Record<
+  GamePhase,
+  { moves: number; blunders: number; mistakes: number }
+> {
+  return {
+    opening: { moves: 0, blunders: 0, mistakes: 0 },
+    middlegame: { moves: 0, blunders: 0, mistakes: 0 },
+    endgame: { moves: 0, blunders: 0, mistakes: 0 },
+  };
+}
+
+/**
+ * Classifies the game phase before a move using deterministic rules in SPEC.md:
+ * - Endgame: total non-pawn non-king material <= 20, OR neither side has a queen
+ *   and total non-pawn non-king material <= 26.
+ * - Opening: not Endgame, and either a Book move or ply <= 16 with >= 1 queen.
+ * - Middlegame: everything else.
+ */
+export function classifyPositionPhase(
+  piecesBefore: readonly BoardPiece[],
+  ply: number,
+  isBookMove: boolean,
+): GamePhase {
+  let nonPawnMaterial = 0;
+  let hasQueen = false;
+  for (const p of piecesBefore) {
+    if (p.type === 'q') {
+      nonPawnMaterial += 9;
+      hasQueen = true;
+    } else if (p.type === 'r') {
+      nonPawnMaterial += 5;
+    } else if (p.type === 'b' || p.type === 'n') {
+      nonPawnMaterial += 3;
+    }
+  }
+
+  if (nonPawnMaterial <= 20 || (!hasQueen && nonPawnMaterial <= 26)) {
+    return 'endgame';
+  }
+  if (isBookMove || (ply <= 16 && hasQueen)) {
+    return 'opening';
+  }
+  return 'middlegame';
+}
+
+export function buildSavedGameInsightsMeta(
+  replay: GameReplay,
+  record: CachedGameAnalysisRecord,
+  openingsBook: OpeningsBook | null,
+): SavedGameInsightsMeta {
+  const opening =
+    openingsBook !== null
+      ? getGameOpeningAtPly(replay, replay.totalPlies, openingsBook)
+      : null;
+
+  const whitePhases = createEmptyPhaseCounts();
+  const blackPhases = createEmptyPhaseCounts();
+  const summary = derivePlayerGameSummary(record, 'white');
+
+  for (const plyResult of summary.plies) {
+    const beforePly = replay.plies[plyResult.ply - 1];
+    if (!beforePly || plyResult.classification === null) {
+      continue;
+    }
+    const phase = classifyPositionPhase(
+      beforePly.pieces,
+      plyResult.ply,
+      plyResult.classification === 'book',
+    );
+    const bucket = plyResult.mover === 'w' ? whitePhases[phase] : blackPhases[phase];
+    bucket.moves += 1;
+    if (plyResult.classification === 'blunder') {
+      bucket.blunders += 1;
+    } else if (plyResult.classification === 'mistake') {
+      bucket.mistakes += 1;
+    }
+  }
+
+  return {
+    opening,
+    whitePhases,
+    blackPhases,
   };
 }
