@@ -138,7 +138,7 @@ export const COMMENTARY_LINES: Readonly<Record<MoveClassification, readonly stri
     'Solid grip across the important squares!',
     'Polished and practical—clean work.',
     'Almost top-tier gold, still glowing bright!',
-    'Good hustle without overcomplicating things.',
+    'Smart hustle without overcomplicating things.',
     'Everything bolted down nice and tight.',
     'Balanced, brisk, and very hard to crack.',
     'Tiny fraction shy of best, still rock solid.',

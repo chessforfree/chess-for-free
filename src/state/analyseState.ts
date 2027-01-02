@@ -1,5 +1,11 @@
+import type { StoredPositionEval } from '../chess/classification';
 import type { ChessGameSummary } from '../chess/games';
-import type { EngineAnalysis } from '../chess/uci';
+import {
+  convertUciPvToSan,
+  parseUciMoveSquares,
+  type EngineAnalysis,
+  type EngineLine,
+} from '../chess/uci';
 
 export interface AnalyseSelectionState {
   readonly selectedGame: ChessGameSummary | null;
@@ -125,6 +131,62 @@ export function engineDisplayReducer(
         engineError: action.error,
       };
   }
+}
+
+export function storedEvalToEngineAnalysis(
+  stored: StoredPositionEval | null | undefined,
+  fen: string,
+): EngineAnalysis | null {
+  if (!stored || stored.timedOut || stored.terminalOutcome !== null) {
+    return null;
+  }
+  const bestMoveUci = stored.bestMoveUci ?? stored.topMoves[0]?.uci ?? null;
+  const { from, to } = parseUciMoveSquares(bestMoveUci);
+  if (!bestMoveUci || !from || !to) {
+    return null;
+  }
+
+  const lines: EngineLine[] = stored.topMoves
+    .filter((tm) => Boolean(tm.uci))
+    .slice(0, 3)
+    .map((tm, index) => {
+      const sq = parseUciMoveSquares(tm.uci);
+      const uciMoves =
+        tm.pvUcis && tm.pvUcis.length > 0 ? tm.pvUcis : [tm.uci];
+      return {
+        multipv: index + 1,
+        depth: stored.depth,
+        score: tm.score,
+        uciMoves,
+        sanMoves: convertUciPvToSan(fen, uciMoves),
+        bestMoveUci: tm.uci,
+        bestMoveFrom: sq.from,
+        bestMoveTo: sq.to,
+      };
+    });
+
+  if (lines.length === 0 && stored.score) {
+    lines.push({
+      multipv: 1,
+      depth: stored.depth,
+      score: stored.score,
+      uciMoves: [bestMoveUci],
+      sanMoves: convertUciPvToSan(fen, [bestMoveUci]),
+      bestMoveUci,
+      bestMoveFrom: from,
+      bestMoveTo: to,
+    });
+  }
+
+  return {
+    depth: stored.depth,
+    lines,
+    bestMoveUci,
+    bestMoveFrom: from,
+    bestMoveTo: to,
+    isFinal: false,
+    timedOut: false,
+  };
 }
 
 export function resolveVisibleAnalysis(params: {

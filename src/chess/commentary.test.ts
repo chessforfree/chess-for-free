@@ -30,6 +30,9 @@ describe('Fact-aware funny commentary bank', () => {
       for (const line of lines) {
         expect(line.trim().length).toBeGreaterThan(8);
         expect(line.trim().length).toBeLessThanOrEqual(85);
+        expect(line.trim()).not.toMatch(
+          /^(book|brilliant|great|best|excellent|good|inaccuracy|mistake|blunder)\b/i,
+        );
       }
     }
   });

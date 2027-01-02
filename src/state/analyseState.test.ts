@@ -8,6 +8,7 @@ import {
   engineDisplayReducer,
   resolveVisibleAnalysis,
   shouldResetAnalyseOnAccountLoad,
+  storedEvalToEngineAnalysis,
 } from './analyseState';
 
 function makeGame(id: string): ChessGameSummary {
@@ -127,6 +128,47 @@ describe('engineDisplayReducer & autoplay visibility', () => {
         isPlaying: false,
         isGameOver: false,
       }),
+    ).toBeNull();
+  });
+
+  it('seeds EngineAnalysis from stored depth-12 evaluations so the best-move arrow shows immediately', () => {
+    const seed = storedEvalToEngineAnalysis(
+      {
+        ply: 0,
+        depth: 12,
+        score: { type: 'cp', value: 30 },
+        bestMoveUci: 'e2e4',
+        topMoves: [
+          {
+            uci: 'e2e4',
+            score: { type: 'cp', value: 30 },
+            pvUcis: ['e2e4', 'e7e5'],
+          },
+        ],
+        timedOut: false,
+        terminalOutcome: null,
+      },
+      'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+    );
+    expect(seed).not.toBeNull();
+    expect(seed!.bestMoveFrom).toBe('e2');
+    expect(seed!.bestMoveTo).toBe('e4');
+    expect(seed!.isFinal).toBe(false);
+    expect(seed!.lines[0]?.sanMoves).toEqual(['1. e4', 'e5']);
+
+    expect(
+      storedEvalToEngineAnalysis(
+        {
+          ply: 1,
+          depth: 0,
+          score: null,
+          bestMoveUci: null,
+          topMoves: [],
+          timedOut: false,
+          terminalOutcome: 'white_win',
+        },
+        'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+      ),
     ).toBeNull();
   });
 });

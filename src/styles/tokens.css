@@ -99,6 +99,22 @@ button {
   cursor: pointer;
 }
 
+button,
+[role='button'],
+.game-row-interactive,
+.home-move-card {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+button:focus-visible,
+[role='button']:focus-visible {
+  outline: 2px solid var(--brand-green);
+  outline-offset: 2px;
+}
+
 a {
   color: var(--brand-green);
 }
@@ -921,12 +937,15 @@ a {
 
 .commentary-slot {
   flex-shrink: 0;
+  height: 76px;
   padding: 4px 8px;
   border-radius: var(--radius-md);
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 3px;
+  justify-content: space-between;
+  gap: 2px;
+  overflow-y: auto;
 }
 
 .commentary-top-row {
@@ -936,9 +955,9 @@ a {
 }
 
 .commentary-slot-text {
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   font-weight: 600;
-  line-height: 1.25;
+  line-height: 1.24;
   color: var(--text-primary);
   white-space: normal;
   word-break: break-word;
@@ -950,6 +969,8 @@ a {
   justify-content: flex-end;
   gap: 6px;
   flex-wrap: wrap;
+  min-height: 24px;
+  flex-shrink: 0;
 }
 
 .whatif-pill {
@@ -1155,13 +1176,24 @@ a {
   overflow: visible;
   border: 2px solid var(--border-strong);
   box-shadow: var(--shadow-sm);
+  -webkit-tap-highlight-color: transparent;
+  -webkit-user-select: none;
   user-select: none;
+  -webkit-touch-callout: none;
   touch-action: manipulation;
+}
+
+.chess-board * {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .chess-board-interactive,
 .chess-board-interactive * {
   touch-action: none;
+  -webkit-tap-highlight-color: transparent;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
   user-select: none;

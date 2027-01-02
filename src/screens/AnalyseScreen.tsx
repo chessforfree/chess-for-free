@@ -62,7 +62,7 @@ import {
 } from '../chess/whatIf';
 import { AdvantageBar } from '../components/AdvantageBar';
 import { ChessBoard } from '../components/ChessBoard';
-import { MOVE_BADGE_META, MoveBadge } from '../components/MoveBadge';
+import { MoveBadge } from '../components/MoveBadge';
 import type {
   AnalysisCoordinatorStatus,
   GameAnalysisCoordinator,
@@ -76,6 +76,7 @@ import {
   INITIAL_ENGINE_DISPLAY_STATE,
   engineDisplayReducer,
   resolveVisibleAnalysis,
+  storedEvalToEngineAnalysis,
 } from '../state/analyseState';
 
 interface AnalyseScreenProps {
@@ -161,6 +162,8 @@ export function AnalyseScreen({
     useState<VoiceAvailability>('pending');
 
   const analysisCacheRef = useRef<Map<string, EngineAnalysis>>(new Map());
+  const cachedRecordRef = useRef<CachedGameAnalysisRecord | null>(cachedRecord);
+  cachedRecordRef.current = cachedRecord;
   const liveDepth12ByFenRef = useRef<Map<string, StoredPositionEval>>(new Map());
   const usedLinesInGameRef = useRef<Set<string>>(new Set());
   const commentaryCacheRef = useRef<Map<string, string>>(new Map());
@@ -314,7 +317,16 @@ export function AnalyseScreen({
     }
 
     coordinator.clearLivePosition(true);
-    dispatchEngine({ type: 'SEARCH_START' });
+    const seedPos =
+      cachedRecordRef.current?.positions[activePlyObj.ply] ??
+      liveDepth12ByFenRef.current.get(activePlyObj.fen) ??
+      null;
+    const seededAnalysis = storedEvalToEngineAnalysis(seedPos, activePlyObj.fen);
+    if (seededAnalysis) {
+      dispatchEngine({ type: 'SEARCH_UPDATE', analysis: seededAnalysis });
+    } else {
+      dispatchEngine({ type: 'SEARCH_START' });
+    }
 
     let cancelled = false;
     const timer = window.setTimeout(() => {
@@ -374,7 +386,8 @@ export function AnalyseScreen({
     coordinator,
   ]);
 
-  // Priority 1 evaluation for manual What-if moves (locks badge at depth 12, never moves a piece)
+  // Priority 1 evaluation for manual What-if moves: always search the current board FIRST
+  // so the best-move arrow & eval bar update right away for the side to move.
   const runWhatIfLiveEvaluation = useCallback(
     (params: {
       readonly branch: WhatIfBranch;
@@ -391,113 +404,141 @@ export function AnalyseScreen({
       if (!step) return;
       const targetPly = step.ply;
 
-      const runAfterStep = (resolvedBefore12: StoredPositionEval | null) => {
+      const resolvedBeforeFromRef =
+        params.evalBefore12 ?? liveDepth12ByFenRef.current.get(beforeFen) ?? null;
+
+      if (resolvedBeforeFromRef) {
+        liveDepth12ByFenRef.current.set(beforeFen, resolvedBeforeFromRef);
+        const withBefore = attachWhatIfDepth12Evals(
+          whatIfBranchRef.current ?? branch,
+          moveIndex,
+          { evalBefore12: resolvedBeforeFromRef },
+        );
+        whatIfBranchRef.current = withBefore;
+        setWhatIfBranch(withBefore);
+      }
+
+      const fetchMissingBeforeBaseline = (afterEval12: StoredPositionEval | null) => {
         if (epoch !== whatIfEpochRef.current) return;
-
-        if (resolvedBefore12) {
-          liveDepth12ByFenRef.current.set(beforeFen, resolvedBefore12);
-          const withBefore = attachWhatIfDepth12Evals(
-            whatIfBranchRef.current ?? branch,
-            moveIndex,
-            { evalBefore12: resolvedBefore12 },
-          );
-          whatIfBranchRef.current = withBefore;
-          setWhatIfBranch(withBefore);
-        }
-
-        if (targetPly.isGameOver && targetPly.terminalOutcome) {
-          const termAfter = toTerminalStoredEval(targetPly.ply, targetPly.terminalOutcome);
-          const locked = attachWhatIfDepth12Evals(
-            whatIfBranchRef.current ?? branch,
-            moveIndex,
-            { evalBefore12: resolvedBefore12, evalAfter12: termAfter },
-          );
+        const cachedBefore = liveDepth12ByFenRef.current.get(beforeFen) ?? resolvedBeforeFromRef;
+        if (cachedBefore) {
+          const curBranch = whatIfBranchRef.current;
+          if (!curBranch) return;
+          const locked = attachWhatIfDepth12Evals(curBranch, moveIndex, {
+            evalBefore12: cachedBefore,
+            evalAfter12: afterEval12,
+          });
           whatIfBranchRef.current = locked;
           setWhatIfBranch(locked);
-          coordinator.clearLivePosition(true);
-          dispatchEngine({ type: 'CLEAR' });
           return;
         }
 
-        dispatchEngine({ type: 'SEARCH_START' });
-        const afterCommand = buildWhatIfUciPositionCommand(replay, branch);
-        const searchDepth = Math.max(SAVED_LABEL_DEPTH, targetDepth);
-        let d12Captured: StoredPositionEval | null =
-          liveDepth12ByFenRef.current.get(targetPly.fen) ?? null;
-
-        const handleSnapshot = (snapshot: EngineAnalysis, isFinal: boolean) => {
-          if (epoch !== whatIfEpochRef.current) return;
-          dispatchEngine({
-            type: isFinal ? 'SEARCH_COMPLETE' : 'SEARCH_UPDATE',
-            analysis: snapshot,
-          });
-
-          if (!d12Captured) {
-            const candidate = toStoredPositionEvalAtDepth12(
-              targetPly.ply,
-              snapshot,
-              null,
-            );
-            if (candidate) {
-              d12Captured = candidate;
-              liveDepth12ByFenRef.current.set(targetPly.fen, candidate);
-            }
-          }
-
-          if (d12Captured) {
-            const curBranch = whatIfBranchRef.current;
-            if (!curBranch || epoch !== whatIfEpochRef.current) return;
-            const updated = attachWhatIfDepth12Evals(curBranch, moveIndex, {
-              evalBefore12: resolvedBefore12,
-              evalAfter12: d12Captured,
-            });
-            whatIfBranchRef.current = updated;
-            setWhatIfBranch(updated);
-          }
-        };
-
+        const turnBefore: Color = beforeFen.split(' ')[1] === 'b' ? 'b' : 'w';
         coordinator.requestLivePosition({
           gameUrl: game.url,
-          positionCommand: afterCommand,
-          fen: targetPly.fen,
-          turn: targetPly.turn,
-          depth: searchDepth,
+          positionCommand: beforePositionCommand,
+          fen: beforeFen,
+          turn: turnBefore,
+          depth: SAVED_LABEL_DEPTH,
           movetimeMs: MAX_MOVETIME_MS,
           multipv: 3,
-          onUpdate: (partial) => handleSnapshot(partial, false),
-          onComplete: (finalResult) => handleSnapshot(finalResult, true),
-          onError: (msg) => {
+          onUpdate: () => undefined,
+          onComplete: (baselineResult) => {
             if (epoch !== whatIfEpochRef.current) return;
-            dispatchEngine({ type: 'SEARCH_ERROR', error: msg });
+            const base12 = toStoredPositionEvalAtDepth12(
+              targetPly.ply - 1,
+              baselineResult,
+              null,
+            );
+            if (!base12) return;
+            liveDepth12ByFenRef.current.set(beforeFen, base12);
+            const curBranch = whatIfBranchRef.current;
+            if (!curBranch) return;
+            const locked = attachWhatIfDepth12Evals(curBranch, moveIndex, {
+              evalBefore12: base12,
+              evalAfter12: afterEval12,
+            });
+            whatIfBranchRef.current = locked;
+            setWhatIfBranch(locked);
           },
+          onError: () => undefined,
         });
       };
 
-      if (params.evalBefore12) {
-        runAfterStep(params.evalBefore12);
+      if (targetPly.isGameOver && targetPly.terminalOutcome) {
+        const termAfter = toTerminalStoredEval(targetPly.ply, targetPly.terminalOutcome);
+        const locked = attachWhatIfDepth12Evals(
+          whatIfBranchRef.current ?? branch,
+          moveIndex,
+          { evalBefore12: resolvedBeforeFromRef, evalAfter12: termAfter },
+        );
+        whatIfBranchRef.current = locked;
+        setWhatIfBranch(locked);
+        coordinator.clearLivePosition(true);
+        dispatchEngine({ type: 'CLEAR' });
+        if (!resolvedBeforeFromRef) {
+          fetchMissingBeforeBaseline(termAfter);
+        }
         return;
       }
 
-      dispatchEngine({ type: 'SEARCH_START' });
-      const turnBefore: Color = beforeFen.split(' ')[1] === 'b' ? 'b' : 'w';
-      coordinator.requestLivePosition({
-        gameUrl: game.url,
-        positionCommand: beforePositionCommand,
-        fen: beforeFen,
-        turn: turnBefore,
-        depth: SAVED_LABEL_DEPTH,
-        movetimeMs: MAX_MOVETIME_MS,
-        multipv: 3,
-        onUpdate: () => undefined,
-        onComplete: (baselineResult) => {
-          if (epoch !== whatIfEpochRef.current) return;
-          const base12 = toStoredPositionEvalAtDepth12(
-            targetPly.ply - 1,
-            baselineResult,
+      let d12Captured: StoredPositionEval | null =
+        liveDepth12ByFenRef.current.get(targetPly.fen) ?? null;
+      const seededAfter = storedEvalToEngineAnalysis(d12Captured, targetPly.fen);
+      if (seededAfter) {
+        dispatchEngine({ type: 'SEARCH_UPDATE', analysis: seededAfter });
+      } else {
+        dispatchEngine({ type: 'SEARCH_START' });
+      }
+
+      const afterCommand = buildWhatIfUciPositionCommand(replay, branch);
+      const searchDepth = Math.max(SAVED_LABEL_DEPTH, targetDepth);
+
+      const handleSnapshot = (snapshot: EngineAnalysis, isFinal: boolean) => {
+        if (epoch !== whatIfEpochRef.current) return;
+        dispatchEngine({
+          type: isFinal ? 'SEARCH_COMPLETE' : 'SEARCH_UPDATE',
+          analysis: snapshot,
+        });
+
+        if (!d12Captured) {
+          const candidate = toStoredPositionEvalAtDepth12(
+            targetPly.ply,
+            snapshot,
             null,
           );
-          runAfterStep(base12);
-        },
+          if (candidate) {
+            d12Captured = candidate;
+            liveDepth12ByFenRef.current.set(targetPly.fen, candidate);
+          }
+        }
+
+        if (d12Captured) {
+          const curBranch = whatIfBranchRef.current;
+          if (!curBranch || epoch !== whatIfEpochRef.current) return;
+          const updated = attachWhatIfDepth12Evals(curBranch, moveIndex, {
+            evalBefore12: liveDepth12ByFenRef.current.get(beforeFen) ?? resolvedBeforeFromRef,
+            evalAfter12: d12Captured,
+          });
+          whatIfBranchRef.current = updated;
+          setWhatIfBranch(updated);
+        }
+
+        if (isFinal && !liveDepth12ByFenRef.current.get(beforeFen) && !resolvedBeforeFromRef) {
+          fetchMissingBeforeBaseline(d12Captured);
+        }
+      };
+
+      coordinator.requestLivePosition({
+        gameUrl: game.url,
+        positionCommand: afterCommand,
+        fen: targetPly.fen,
+        turn: targetPly.turn,
+        depth: searchDepth,
+        movetimeMs: MAX_MOVETIME_MS,
+        multipv: 3,
+        onUpdate: (partial) => handleSnapshot(partial, false),
+        onComplete: (finalResult) => handleSnapshot(finalResult, true),
         onError: (msg) => {
           if (epoch !== whatIfEpochRef.current) return;
           dispatchEngine({ type: 'SEARCH_ERROR', error: msg });
@@ -627,6 +668,15 @@ export function AnalyseScreen({
     whatIfBranchRef.current = nextBranch;
     setAnimatePieces(false);
     setWhatIfBranch(nextBranch);
+    const activeAfterUndo = getActiveWhatIfPly(nextBranch);
+    const cachedEval12 =
+      nextBranch.moves[nextBranch.moves.length - 1]?.evalAfter12 ??
+      liveDepth12ByFenRef.current.get(activeAfterUndo.fen) ??
+      null;
+    const seeded = storedEvalToEngineAnalysis(cachedEval12, activeAfterUndo.fen);
+    if (seeded) {
+      dispatchEngine({ type: 'SEARCH_UPDATE', analysis: seeded });
+    }
     refreshWhatIfDisplayAfterUndo(nextBranch, myEpoch);
   }, [exitWhatIfToRealPly, refreshWhatIfDisplayAfterUndo]);
 
@@ -937,7 +987,7 @@ export function AnalyseScreen({
     return movePrefix;
   }, [activePly.terminalReason, activePly.san, activePly.ply, commentaryQuip]);
 
-  // Speak only the latest move when Voice is enabled
+  // Speak only the funny commentary for the latest move when Voice is enabled
   useEffect(() => {
     if (
       !game ||
@@ -946,23 +996,17 @@ export function AnalyseScreen({
       isTabHidden ||
       isPlaying ||
       isLoadingPgn ||
-      !activePly.san
+      !activePly.san ||
+      !commentaryQuip
     ) {
       return;
     }
-    if (!moveBadge && !activePly.terminalReason) {
-      return;
-    }
-    const speakKey = `${commentaryKey ?? activePly.fen}:${commentaryMainText}`;
+    const speakKey = `${commentaryKey ?? activePly.fen}:${commentaryQuip}`;
     if (lastSpokenKeyRef.current === speakKey) {
       return;
     }
     lastSpokenKeyRef.current = speakKey;
-    const badgeWord = moveBadge ? `${MOVE_BADGE_META[moveBadge].label}. ` : '';
-    const speechText = commentaryQuip
-      ? `${badgeWord}${commentaryQuip}`
-      : commentaryMainText;
-    voiceControllerRef.current?.speak(speechText);
+    voiceControllerRef.current?.speak(commentaryQuip);
   }, [
     game,
     voiceEnabled,
@@ -971,12 +1015,9 @@ export function AnalyseScreen({
     isPlaying,
     isLoadingPgn,
     activePly.san,
-    activePly.terminalReason,
     activePly.fen,
-    moveBadge,
     commentaryKey,
     commentaryQuip,
-    commentaryMainText,
   ]);
 
   const canExplain = isExplainableClassification(moveBadge);
@@ -1264,40 +1305,38 @@ export function AnalyseScreen({
             <span className="commentary-slot-text">{commentaryMainText}</span>
           </div>
 
-          {(isWhatIf || openingInfo || showGameClassifyProgress || canExplain) && (
-            <div className="commentary-meta-bar">
-              {isWhatIf && (
-                <span className="whatif-pill">
-                  What-if · +{whatIfBranch!.moves.length} move
-                  {whatIfBranch!.moves.length === 1 ? '' : 's'}
-                </span>
-              )}
-              {!isWhatIf && openingInfo && (
-                <span
-                  className="opening-name-pill"
-                  title={`${openingInfo.eco}: ${openingInfo.name}`}
-                >
-                  {openingInfo.eco} {openingInfo.name}
-                </span>
-              )}
-              {showGameClassifyProgress && (
-                <span className="analyse-ply-counter">
-                  D12 {queueStatus.currentDonePositions}/{queueStatus.currentTotalPositions}
-                </span>
-              )}
-              {canExplain && (
-                <button
-                  type="button"
-                  className={`btn btn-secondary explain-btn${explainOpen ? ' active-toggle' : ''}`}
-                  onClick={() => setExplainOpen((prev) => !prev)}
-                  aria-expanded={explainOpen}
-                >
-                  <Lightbulb size={13} />
-                  <span>Explain</span>
-                </button>
-              )}
-            </div>
-          )}
+          <div className="commentary-meta-bar">
+            {isWhatIf && (
+              <span className="whatif-pill">
+                What-if · +{whatIfBranch!.moves.length} move
+                {whatIfBranch!.moves.length === 1 ? '' : 's'}
+              </span>
+            )}
+            {!isWhatIf && openingInfo && (
+              <span
+                className="opening-name-pill"
+                title={`${openingInfo.eco}: ${openingInfo.name}`}
+              >
+                {openingInfo.eco} {openingInfo.name}
+              </span>
+            )}
+            {showGameClassifyProgress && (
+              <span className="analyse-ply-counter">
+                D12 {queueStatus.currentDonePositions}/{queueStatus.currentTotalPositions}
+              </span>
+            )}
+            {canExplain && (
+              <button
+                type="button"
+                className={`btn btn-secondary explain-btn${explainOpen ? ' active-toggle' : ''}`}
+                onClick={() => setExplainOpen((prev) => !prev)}
+                aria-expanded={explainOpen}
+              >
+                <Lightbulb size={13} />
+                <span>Explain</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {voiceEnabled && voiceAvailability === 'unavailable' && (
