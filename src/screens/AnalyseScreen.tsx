@@ -68,10 +68,8 @@ import { AdvantageBar } from '../components/AdvantageBar';
 import { ChessBoard } from '../components/ChessBoard';
 import { MoveBadge } from '../components/MoveBadge';
 import type { PieceSetId } from '../components/pieceAssets';
-import type {
-  AnalysisCoordinatorStatus,
-  GameAnalysisCoordinator,
-} from '../services/analysisCoordinator';
+import type { GameAnalysisCoordinator } from '../services/analysisCoordinator';
+import { useCoordinatorStatus } from '../services/useCoordinatorStatus';
 import { playChessSound, unlockAudioOnUserTap } from '../services/sound';
 import {
   SpeechVoiceController,
@@ -97,7 +95,6 @@ interface AnalyseScreenProps {
   readonly defaultMaxDepth: AnalysisMaxDepthOption;
   readonly isActiveScreen: boolean;
   readonly coordinator: GameAnalysisCoordinator;
-  readonly queueStatus: AnalysisCoordinatorStatus;
   readonly gameSummary: PlayerGameAnalysisSummary | null;
   readonly cachedRecord: CachedGameAnalysisRecord | null;
   readonly initialPly: number | null;
@@ -114,6 +111,31 @@ const DEFAULT_DEPTH = 18;
 const MAX_MOVETIME_MS = 5000;
 const STEP_DEBOUNCE_MS = 220;
 
+function OpenedGameClassifyPill({
+  coordinator,
+  gameUrl,
+  isWhatIf,
+}: {
+  readonly coordinator: GameAnalysisCoordinator;
+  readonly gameUrl: string;
+  readonly isWhatIf: boolean;
+}) {
+  const queueStatus = useCoordinatorStatus(coordinator);
+  if (
+    isWhatIf ||
+    queueStatus.mode !== 'opened_game' ||
+    queueStatus.activeGameUrl !== gameUrl ||
+    queueStatus.currentTotalPositions <= 0
+  ) {
+    return null;
+  }
+  return (
+    <span className="analyse-ply-counter">
+      D12 {queueStatus.currentDonePositions}/{queueStatus.currentTotalPositions}
+    </span>
+  );
+}
+
 export function AnalyseScreen({
   game,
   pgn,
@@ -126,7 +148,6 @@ export function AnalyseScreen({
   defaultMaxDepth,
   isActiveScreen,
   coordinator,
-  queueStatus,
   gameSummary,
   cachedRecord,
   initialPly,
@@ -1250,12 +1271,6 @@ export function AnalyseScreen({
         color: 'White',
       };
 
-  const showGameClassifyProgress =
-    !isWhatIf &&
-    queueStatus.mode === 'opened_game' &&
-    queueStatus.activeGameUrl === game.url &&
-    queueStatus.currentTotalPositions > 0;
-
   return (
     <section className="analyse-screen">
       <div className="analyse-primary">
@@ -1406,11 +1421,11 @@ export function AnalyseScreen({
                 {openingInfo.eco} {openingInfo.name}
               </span>
             )}
-            {showGameClassifyProgress && (
-              <span className="analyse-ply-counter">
-                D12 {queueStatus.currentDonePositions}/{queueStatus.currentTotalPositions}
-              </span>
-            )}
+            <OpenedGameClassifyPill
+              coordinator={coordinator}
+              gameUrl={game.url}
+              isWhatIf={isWhatIf}
+            />
             {resultBanner?.isRealResult && (
               <button
                 type="button"

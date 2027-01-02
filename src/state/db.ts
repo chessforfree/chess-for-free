@@ -366,6 +366,50 @@ export async function getAllCachedAnalyses(): Promise<
   }
 }
 
+export async function streamCachedAnalyses(options: {
+  readonly batchSize?: number;
+  readonly isCancelled?: () => boolean;
+  readonly onBatch: (records: readonly CachedGameAnalysisRecord[]) => void | Promise<void>;
+}): Promise<CacheOperationResult<number>> {
+  const batchSize = options.batchSize ?? 25;
+  let db: IDBDatabase | null = null;
+  let totalRead = 0;
+
+  try {
+    db = await openDatabase();
+    let lastKey: string | null = null;
+
+    while (!options.isCancelled?.()) {
+      const tx = db.transaction(STORE_ANALYSES, 'readonly');
+      const store = tx.objectStore(STORE_ANALYSES);
+      const range: IDBKeyRange | undefined =
+        lastKey !== null ? IDBKeyRange.lowerBound(lastKey, true) : undefined;
+      const batch: CachedGameAnalysisRecord[] = await runIdbRequest(
+        store.getAll(range, batchSize) as IDBRequest<CachedGameAnalysisRecord[]>,
+      );
+
+      if (options.isCancelled?.() || batch.length === 0) {
+        break;
+      }
+
+      totalRead += batch.length;
+      lastKey = batch[batch.length - 1]!.url;
+      await options.onBatch(batch);
+
+      if (batch.length < batchSize) {
+        break;
+      }
+      await yieldToBrowser();
+    }
+
+    return { ok: true, value: totalRead };
+  } catch (err) {
+    return { ok: false, notice: classifyStorageError(err) };
+  } finally {
+    db?.close();
+  }
+}
+
 export async function deleteCachedAnalysis(
   url: string,
 ): Promise<CacheOperationResult<void>> {

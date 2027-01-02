@@ -2,19 +2,23 @@ import type { Color } from 'chess.js';
 import {
   ANALYSIS_VERSION,
   SAVED_LABEL_DEPTH,
-  buildPliesMetaFromReplay,
-  buildSavedGameInsightsMeta,
   type CachedGameAnalysisRecord,
   type StoredPlyMeta,
   type StoredPositionEval,
 } from '../chess/classification';
 import type { ChessGameSummary } from '../chess/games';
 import type { OpeningsBook } from '../chess/openings';
-import { buildUciPositionCommand, parseGameReplay } from '../chess/replay';
 import type { EngineAnalysis } from '../chess/uci';
+import {
+  buildUciCommandFromSteps,
+  createClassificationProcessor,
+  yieldToMainThread,
+  type ClassificationProcessor,
+} from './classificationWorkerClient';
 import type { AnalyzePositionRequest } from './stockfishEngine';
 
 export const BACKGROUND_MOVETIME_MS = 25000;
+export const STATUS_THROTTLE_MS = 500;
 
 export interface EnginePort {
   analyzePosition(request: AnalyzePositionRequest): number;
@@ -31,6 +35,7 @@ export interface AnalysisCoordinatorStatus {
   readonly currentDonePositions: number;
   readonly currentTotalPositions: number;
   readonly queuePaused: boolean;
+  readonly interactionPaused: boolean;
   readonly isAnalyseActive: boolean;
   readonly isTabHidden: boolean;
   readonly lastGameDurationMs: number | null;
@@ -61,6 +66,8 @@ export interface CoordinatorDependencies {
   readonly onStatusChanged: (status: AnalysisCoordinatorStatus) => void;
   readonly now?: () => number;
   readonly positionMovetimeMs?: number;
+  readonly initialQueuePaused?: boolean;
+  readonly processor?: ClassificationProcessor;
 }
 
 export interface CoordinatorContext {
@@ -74,7 +81,8 @@ export interface CoordinatorContext {
 /**
  * Upgrades any cached analysis records whose stored analysisVersion is older than
  * `ANALYSIS_VERSION` by recalculating sacrifice, Book, opening, and phase metadata
- * directly from their PGN without re-running Stockfish.
+ * directly from their PGN without re-running Stockfish, one game at a time in the
+ * classification worker (or yielded fallback) so UI taps remain responsive.
  * If a stale record's PGN cannot be loaded or parsed, deletes the stale record so
  * the game can be analysed cleanly later.
  */
@@ -85,6 +93,9 @@ export async function recalculateStaleAnalysisRecords(params: {
   readonly saveAnalysis: (record: CachedGameAnalysisRecord) => Promise<void>;
   readonly deleteAnalysis: (url: string) => Promise<void>;
   readonly nowMs?: number;
+  readonly processor?: ClassificationProcessor;
+  readonly onRecordUpgraded?: (record: CachedGameAnalysisRecord) => void;
+  readonly isCancelled?: () => boolean;
 }): Promise<Map<string, CachedGameAnalysisRecord>> {
   const result = new Map<string, CachedGameAnalysisRecord>();
   const stale = params.records.filter(
@@ -102,49 +113,67 @@ export async function recalculateStaleAnalysisRecords(params: {
     return result;
   }
 
-  const openingsBook = await params.loadOpenings();
-  if (!openingsBook) {
-    // Keep stale records untouched if openings book isn't available yet
+  const ownsProcessor = !params.processor;
+  const processor = params.processor ?? createClassificationProcessor();
+
+  try {
+    const openingsReady = await processor.initOpenings(params.loadOpenings);
+    if (!openingsReady) {
+      // Keep stale records untouched if openings book isn't available yet
+      for (const rec of stale) {
+        result.set(rec.url, rec);
+      }
+      return result;
+    }
+
+    const nowMs = params.nowMs ?? Date.now();
     for (const rec of stale) {
-      result.set(rec.url, rec);
+      if (params.isCancelled?.()) {
+        break;
+      }
+
+      const pgn = await params.loadPgn(rec.url);
+      if (params.isCancelled?.()) {
+        break;
+      }
+      if (!pgn) {
+        await params.deleteAnalysis(rec.url);
+        await yieldToMainThread();
+        continue;
+      }
+
+      const outcome = await processor.upgradeRecord({
+        record: rec,
+        pgn,
+        nowMs,
+        loadOpenings: params.loadOpenings,
+      });
+      if (params.isCancelled?.()) {
+        break;
+      }
+
+      if (!outcome.ok) {
+        if (outcome.reason === 'invalid_pgn') {
+          await params.deleteAnalysis(rec.url);
+        } else {
+          result.set(rec.url, rec);
+        }
+        await yieldToMainThread();
+        continue;
+      }
+
+      await params.saveAnalysis(outcome.upgraded);
+      result.set(outcome.upgraded.url, outcome.upgraded);
+      params.onRecordUpgraded?.(outcome.upgraded);
+      await yieldToMainThread();
     }
+
     return result;
-  }
-
-  const nowMs = params.nowMs ?? Date.now();
-  for (const rec of stale) {
-    const pgn = await params.loadPgn(rec.url);
-    if (!pgn) {
-      await params.deleteAnalysis(rec.url);
-      continue;
+  } finally {
+    if (ownsProcessor) {
+      processor.dispose();
     }
-
-    const replay = parseGameReplay(pgn);
-    if (replay.error) {
-      await params.deleteAnalysis(rec.url);
-      continue;
-    }
-
-    const updatedPliesMeta = buildPliesMetaFromReplay(replay, openingsBook);
-    const baseUpgraded: CachedGameAnalysisRecord = {
-      ...rec,
-      analysisVersion: ANALYSIS_VERSION,
-      totalPlies: replay.totalPlies,
-      isStandardStart: replay.initialFen === null,
-      pliesMeta: updatedPliesMeta,
-      updatedAt: nowMs,
-    };
-    const insightsMeta = buildSavedGameInsightsMeta(replay, baseUpgraded, openingsBook);
-    const upgraded: CachedGameAnalysisRecord = {
-      ...baseUpgraded,
-      insightsMeta,
-    };
-
-    await params.saveAnalysis(upgraded);
-    result.set(upgraded.url, upgraded);
   }
-
-  return result;
 }
 
 type EvaluateOutcome = 'done' | 'preempted' | 'skipped';
@@ -159,19 +188,18 @@ export class GameAnalysisCoordinator {
   private readonly deps: CoordinatorDependencies;
   private readonly now: () => number;
   private readonly positionMovetimeMs: number;
+  private readonly processor: ClassificationProcessor;
+  private readonly ownsProcessor: boolean;
 
   private gamesNewestFirst: readonly ChessGameSummary[] = [];
   private analysesByUrl = new Map<string, CachedGameAnalysisRecord>();
   private skippedUrlsThisSession = new Set<string>();
-  private context: CoordinatorContext = {
-    isAnalyseActive: false,
-    openedGame: null,
-    openedGamePgn: null,
-    isTabHidden: false,
-    queuePaused: false,
-  };
+  private pendingUpgradeUrls = new Set<string>();
+  private context: CoordinatorContext;
 
   private liveActive = false;
+  private interactionPaused = false;
+  private activePriority: 'opened_game' | 'queue' | null = null;
   private lastEngineGameUrl: string | null = null;
 
   private loopRunning = false;
@@ -181,29 +209,84 @@ export class GameAnalysisCoordinator {
   private schedulePending = false;
   private disposed = false;
 
-  private status: AnalysisCoordinatorStatus = {
-    mode: 'idle',
-    activeGameUrl: null,
-    activeOpponent: null,
-    currentDonePositions: 0,
-    currentTotalPositions: 0,
-    queuePaused: false,
-    isAnalyseActive: false,
-    isTabHidden: false,
-    lastGameDurationMs: null,
-    averageGameDurationMs: null,
-    error: null,
-    notice: null,
-  };
+  private statusListeners = new Set<() => void>();
+  private lastStatusNotifyAt: number | null = null;
+  private statusFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private status: AnalysisCoordinatorStatus;
 
   constructor(deps: CoordinatorDependencies) {
     this.deps = deps;
     this.now = deps.now ?? (() => performance.now());
     this.positionMovetimeMs = deps.positionMovetimeMs ?? BACKGROUND_MOVETIME_MS;
+    this.ownsProcessor = !deps.processor;
+    this.processor = deps.processor ?? createClassificationProcessor();
+
+    const initialQueuePaused = Boolean(deps.initialQueuePaused);
+    this.context = {
+      isAnalyseActive: false,
+      openedGame: null,
+      openedGamePgn: null,
+      isTabHidden: false,
+      queuePaused: initialQueuePaused,
+    };
+    this.status = {
+      mode: initialQueuePaused ? 'paused' : 'idle',
+      activeGameUrl: null,
+      activeOpponent: null,
+      currentDonePositions: 0,
+      currentTotalPositions: 0,
+      queuePaused: initialQueuePaused,
+      interactionPaused: false,
+      isAnalyseActive: false,
+      isTabHidden: false,
+      lastGameDurationMs: null,
+      averageGameDurationMs: null,
+      error: null,
+      notice: null,
+    };
   }
 
   getStatus(): AnalysisCoordinatorStatus {
     return this.status;
+  }
+
+  subscribeStatus(listener: () => void): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  setPendingUpgradeUrls(urls: Iterable<string>): void {
+    this.pendingUpgradeUrls = new Set(urls);
+  }
+
+  applyUpgradedRecords(records: readonly CachedGameAnalysisRecord[]): void {
+    if (this.disposed || records.length === 0) return;
+    for (const rec of records) {
+      this.pendingUpgradeUrls.delete(rec.url);
+      this.analysesByUrl.set(rec.url, rec);
+    }
+    this.recomputeDurationStats();
+    this.requestSchedule();
+  }
+
+  setInteractionPaused(paused: boolean): void {
+    if (this.disposed || this.interactionPaused === paused) {
+      return;
+    }
+    this.interactionPaused = paused;
+    if (paused && this.activePriority === 'queue') {
+      this.cancelBackgroundRun();
+      if (!this.liveActive) {
+        this.deps.engine.stop();
+      }
+    }
+    this.updateModeStatus();
+    if (!paused) {
+      this.requestSchedule();
+    }
   }
 
   setGamesAndAnalyses(
@@ -247,11 +330,14 @@ export class GameAnalysisCoordinator {
     const isNewGame = this.lastEngineGameUrl !== req.gameUrl;
     this.lastEngineGameUrl = req.gameUrl;
 
-    this.emitStatus({
-      mode: 'live',
-      activeGameUrl: req.gameUrl,
-      error: null,
-    });
+    this.emitStatus(
+      {
+        mode: 'live',
+        activeGameUrl: req.gameUrl,
+        error: null,
+      },
+      true,
+    );
 
     this.deps.engine.analyzePosition({
       positionCommand: req.positionCommand,
@@ -296,6 +382,7 @@ export class GameAnalysisCoordinator {
     this.gamesNewestFirst = [];
     this.analysesByUrl = new Map();
     this.skippedUrlsThisSession.clear();
+    this.pendingUpgradeUrls.clear();
     this.context = {
       ...this.context,
       openedGame: null,
@@ -312,24 +399,35 @@ export class GameAnalysisCoordinator {
       }
     }
 
-    this.emitStatus({
-      mode: 'idle',
-      activeGameUrl: null,
-      activeOpponent: null,
-      currentDonePositions: 0,
-      currentTotalPositions: 0,
-      lastGameDurationMs: null,
-      averageGameDurationMs: null,
-      error: null,
-      notice: null,
-    });
+    this.emitStatus(
+      {
+        mode: this.context.queuePaused ? 'paused' : 'idle',
+        activeGameUrl: null,
+        activeOpponent: null,
+        currentDonePositions: 0,
+        currentTotalPositions: 0,
+        lastGameDurationMs: null,
+        averageGameDurationMs: null,
+        error: null,
+        notice: null,
+      },
+      true,
+    );
   }
 
   dispose(): void {
     this.disposed = true;
     this.liveActive = false;
+    if (this.statusFlushTimer !== null) {
+      clearTimeout(this.statusFlushTimer);
+      this.statusFlushTimer = null;
+    }
+    this.statusListeners.clear();
     this.cancelBackgroundRun();
     this.deps.engine.dispose();
+    if (this.ownsProcessor) {
+      this.processor.dispose();
+    }
   }
 
   private cancelBackgroundRun(): void {
@@ -341,26 +439,41 @@ export class GameAnalysisCoordinator {
     }
   }
 
-  private recomputeDurationStats(): void {
+  private recomputeDurationStats(emit = true): Partial<AnalysisCoordinatorStatus> {
     const completed = Array.from(this.analysesByUrl.values())
       .filter((r) => r.isComplete && r.activeElapsedMs > 0)
       .sort((a, b) => (b.completedAt ?? b.updatedAt) - (a.completedAt ?? a.updatedAt));
 
     if (completed.length === 0) {
-      this.status = {
-        ...this.status,
+      const patch: Partial<AnalysisCoordinatorStatus> = {
         lastGameDurationMs: null,
         averageGameDurationMs: null,
       };
-      return;
+      if (
+        emit &&
+        (this.status.lastGameDurationMs !== null ||
+          this.status.averageGameDurationMs !== null)
+      ) {
+        this.emitStatus(patch, true);
+      }
+      return patch;
     }
 
     const totalMs = completed.reduce((acc, r) => acc + r.activeElapsedMs, 0);
-    this.status = {
-      ...this.status,
-      lastGameDurationMs: completed[0]!.activeElapsedMs,
-      averageGameDurationMs: totalMs / completed.length,
+    const lastMs = completed[0]!.activeElapsedMs;
+    const avgMs = totalMs / completed.length;
+    const patch: Partial<AnalysisCoordinatorStatus> = {
+      lastGameDurationMs: lastMs,
+      averageGameDurationMs: avgMs,
     };
+    if (
+      emit &&
+      (this.status.lastGameDurationMs !== lastMs ||
+        this.status.averageGameDurationMs !== avgMs)
+    ) {
+      this.emitStatus(patch, true);
+    }
+    return patch;
   }
 
   private updateModeStatus(): void {
@@ -369,27 +482,105 @@ export class GameAnalysisCoordinator {
       mode = 'live';
     } else if (this.context.isTabHidden) {
       mode = 'paused';
-    } else if (!this.context.isAnalyseActive && this.context.queuePaused) {
+    } else if (
+      !this.context.isAnalyseActive &&
+      (this.context.queuePaused || this.interactionPaused)
+    ) {
       mode = 'paused';
     } else if (!this.loopRunning) {
       mode = 'idle';
     }
 
-    this.emitStatus({
-      mode,
-      queuePaused: this.context.queuePaused,
-      isAnalyseActive: this.context.isAnalyseActive,
-      isTabHidden: this.context.isTabHidden,
-    });
+    this.emitStatus(
+      {
+        mode,
+        queuePaused: this.context.queuePaused,
+        interactionPaused: this.interactionPaused,
+        isAnalyseActive: this.context.isAnalyseActive,
+        isTabHidden: this.context.isTabHidden,
+      },
+      true,
+    );
   }
 
-  private emitStatus(patch: Partial<AnalysisCoordinatorStatus>): void {
+  private dispatchStatusNotifications(): void {
+    this.lastStatusNotifyAt = this.now();
+    this.deps.onStatusChanged(this.status);
+    for (const listener of this.statusListeners) {
+      listener();
+    }
+  }
+
+  private emitStatus(patch: Partial<AnalysisCoordinatorStatus>, immediate = false): void {
+    const prev = this.status;
     const next: AnalysisCoordinatorStatus = {
-      ...this.status,
+      ...prev,
       ...patch,
     };
+
+    const changed =
+      prev.mode !== next.mode ||
+      prev.activeGameUrl !== next.activeGameUrl ||
+      prev.activeOpponent !== next.activeOpponent ||
+      prev.currentDonePositions !== next.currentDonePositions ||
+      prev.currentTotalPositions !== next.currentTotalPositions ||
+      prev.queuePaused !== next.queuePaused ||
+      prev.interactionPaused !== next.interactionPaused ||
+      prev.isAnalyseActive !== next.isAnalyseActive ||
+      prev.isTabHidden !== next.isTabHidden ||
+      prev.lastGameDurationMs !== next.lastGameDurationMs ||
+      prev.averageGameDurationMs !== next.averageGameDurationMs ||
+      prev.error !== next.error ||
+      prev.notice !== next.notice;
+
+    if (!changed) {
+      return;
+    }
+
+    const structuralChange =
+      prev.mode !== next.mode ||
+      prev.activeGameUrl !== next.activeGameUrl ||
+      prev.queuePaused !== next.queuePaused ||
+      prev.interactionPaused !== next.interactionPaused ||
+      prev.isAnalyseActive !== next.isAnalyseActive ||
+      prev.isTabHidden !== next.isTabHidden ||
+      prev.lastGameDurationMs !== next.lastGameDurationMs ||
+      prev.averageGameDurationMs !== next.averageGameDurationMs ||
+      prev.error !== next.error ||
+      prev.notice !== next.notice;
+
     this.status = next;
-    this.deps.onStatusChanged(next);
+
+    if (immediate || structuralChange) {
+      if (this.statusFlushTimer !== null) {
+        clearTimeout(this.statusFlushTimer);
+        this.statusFlushTimer = null;
+      }
+      this.dispatchStatusNotifications();
+      return;
+    }
+
+    const elapsed =
+      this.lastStatusNotifyAt === null ? Infinity : this.now() - this.lastStatusNotifyAt;
+
+    if (elapsed >= STATUS_THROTTLE_MS) {
+      if (this.statusFlushTimer !== null) {
+        clearTimeout(this.statusFlushTimer);
+        this.statusFlushTimer = null;
+      }
+      this.dispatchStatusNotifications();
+      return;
+    }
+
+    if (this.statusFlushTimer === null && !this.disposed) {
+      const waitMs = Math.max(16, Math.ceil(STATUS_THROTTLE_MS - elapsed));
+      this.statusFlushTimer = setTimeout(() => {
+        this.statusFlushTimer = null;
+        if (!this.disposed) {
+          this.dispatchStatusNotifications();
+        }
+      }, waitMs);
+    }
   }
 
   private requestSchedule(): void {
@@ -437,12 +628,15 @@ export class GameAnalysisCoordinator {
     }
 
     // Priority 3: Background queue (only when not in Analyse and not paused)
-    if (this.context.queuePaused) {
+    if (this.context.queuePaused || this.interactionPaused) {
       return null;
     }
 
     for (const game of this.gamesNewestFirst) {
       if (this.skippedUrlsThisSession.has(game.url)) {
+        continue;
+      }
+      if (this.pendingUpgradeUrls.has(game.url)) {
         continue;
       }
       const existing = this.analysesByUrl.get(game.url);
@@ -473,12 +667,20 @@ export class GameAnalysisCoordinator {
         }
 
         const runGen = this.loopGeneration;
-        const outcome = await this.evaluateGame(
-          target.game,
-          target.inlinePgn,
-          target.priority,
-          runGen,
-        );
+        this.activePriority = target.priority;
+        let outcome: EvaluateOutcome;
+        try {
+          outcome = await this.evaluateGame(
+            target.game,
+            target.inlinePgn,
+            target.priority,
+            runGen,
+          );
+        } finally {
+          if (this.activePriority === target.priority) {
+            this.activePriority = null;
+          }
+        }
         if (outcome === 'skipped') {
           // Continue with the next game cleanly; never stop the entire queue
           continue;
@@ -490,19 +692,23 @@ export class GameAnalysisCoordinator {
       }
     } finally {
       this.loopRunning = false;
+      this.activePriority = null;
       if (!this.liveActive) {
-        this.emitStatus({
-          mode:
-            this.context.queuePaused && !this.context.isAnalyseActive
-              ? 'paused'
-              : this.context.isTabHidden
-                ? 'paused'
-                : 'idle',
-          activeGameUrl: null,
-          activeOpponent: null,
-          currentDonePositions: 0,
-          currentTotalPositions: 0,
-        });
+        const pausedMode =
+          this.context.isTabHidden ||
+          (!this.context.isAnalyseActive &&
+            (this.context.queuePaused || this.interactionPaused));
+        this.emitStatus(
+          {
+            mode: pausedMode ? 'paused' : 'idle',
+            activeGameUrl: null,
+            activeOpponent: null,
+            currentDonePositions: 0,
+            currentTotalPositions: 0,
+            interactionPaused: this.interactionPaused,
+          },
+          true,
+        );
       }
       if (shouldReschedule && !this.disposed && this.pickNextTarget() !== null) {
         this.requestSchedule();
@@ -512,7 +718,7 @@ export class GameAnalysisCoordinator {
 
   private skipGameWithNotice(url: string, notice: string): 'skipped' {
     this.skippedUrlsThisSession.add(url);
-    this.emitStatus({ notice });
+    this.emitStatus({ notice }, true);
     return 'skipped';
   }
 
@@ -540,28 +746,25 @@ export class GameAnalysisCoordinator {
       );
     }
 
-    const replay = parseGameReplay(pgn);
-    if (replay.error) {
+    const prepared = await this.processor.prepareGame({
+      pgn,
+      loadOpenings: this.deps.loadOpenings,
+    });
+    if (isStale()) return 'preempted';
+
+    if (prepared.error) {
       return this.skipGameWithNotice(
         game.url,
         `Skipped game vs ${game.opponentUsername} (could not parse PGN).`,
       );
     }
 
-    let openingsBook: OpeningsBook | null = null;
-    try {
-      openingsBook = await this.deps.loadOpenings();
-    } catch {
-      openingsBook = null;
-    }
-    if (isStale()) return 'preempted';
-
     const existing = this.analysesByUrl.get(game.url);
     const canResume =
       existing &&
       existing.depth === SAVED_LABEL_DEPTH &&
       existing.analysisVersion === ANALYSIS_VERSION &&
-      existing.totalPlies === replay.totalPlies;
+      existing.totalPlies === prepared.totalPlies;
 
     const positions: Record<number, StoredPositionEval> = canResume
       ? { ...existing.positions }
@@ -570,11 +773,11 @@ export class GameAnalysisCoordinator {
 
     const pliesMeta: Record<number, StoredPlyMeta> = canResume
       ? { ...existing.pliesMeta }
-      : buildPliesMetaFromReplay(replay, openingsBook);
+      : { ...prepared.pliesMeta };
 
     // Score terminal positions (including stalemate/draws as 50) without calling engine
-    for (let ply = 0; ply <= replay.totalPlies; ply += 1) {
-      const plyObj = replay.plies[ply];
+    for (let ply = 0; ply <= prepared.totalPlies; ply += 1) {
+      const plyObj = prepared.plySteps[ply];
       if (!plyObj) continue;
       if (plyObj.isGameOver && !positions[ply]) {
         positions[ply] = {
@@ -589,17 +792,17 @@ export class GameAnalysisCoordinator {
       }
     }
 
-    const totalPositions = replay.totalPlies + 1;
+    const totalPositions = prepared.totalPlies + 1;
     const countDone = () => Object.keys(positions).length;
 
-    const buildRecord = (isComplete: boolean): CachedGameAnalysisRecord => {
+    const buildBaseRecord = (isComplete: boolean): CachedGameAnalysisRecord => {
       const nowMs = Date.now();
-      const base: CachedGameAnalysisRecord = {
+      return {
         url: game.url,
         analysisVersion: ANALYSIS_VERSION,
         depth: SAVED_LABEL_DEPTH,
-        totalPlies: replay.totalPlies,
-        isStandardStart: replay.initialFen === null,
+        totalPlies: prepared.totalPlies,
+        isStandardStart: prepared.isStandardStart,
         positions: { ...positions },
         pliesMeta: { ...pliesMeta },
         activeElapsedMs,
@@ -607,13 +810,21 @@ export class GameAnalysisCoordinator {
         completedAt: isComplete ? nowMs : undefined,
         updatedAt: nowMs,
       };
-      if (!isComplete) {
-        return base;
+    };
+
+    const buildCompleteRecord = async (): Promise<CachedGameAnalysisRecord | null> => {
+      const base = buildBaseRecord(true);
+      const insightsMeta =
+        existing?.insightsMeta ??
+        (await this.processor.finalizeInsights({
+          pgn,
+          record: base,
+          loadOpenings: this.deps.loadOpenings,
+        }));
+      if (isStale()) {
+        return null;
       }
-      return {
-        ...base,
-        insightsMeta: buildSavedGameInsightsMeta(replay, base, openingsBook),
-      };
+      return insightsMeta ? { ...base, insightsMeta } : base;
     };
 
     const persistSafely = async (rec: CachedGameAnalysisRecord): Promise<boolean> => {
@@ -635,7 +846,8 @@ export class GameAnalysisCoordinator {
     };
 
     if (countDone() >= totalPositions) {
-      const doneRecord = buildRecord(true);
+      const doneRecord = await buildCompleteRecord();
+      if (!doneRecord) return 'preempted';
       const stillValid = await persistSafely(doneRecord);
       if (!stillValid) return 'preempted';
       this.deps.onRecordUpdated(doneRecord);
@@ -643,16 +855,19 @@ export class GameAnalysisCoordinator {
       return 'done';
     }
 
-    this.emitStatus({
-      mode: priority,
-      activeGameUrl: game.url,
-      activeOpponent: game.opponentUsername,
-      currentDonePositions: countDone(),
-      currentTotalPositions: totalPositions,
-      error: null,
-    });
+    this.emitStatus(
+      {
+        mode: priority,
+        activeGameUrl: game.url,
+        activeOpponent: game.opponentUsername,
+        currentDonePositions: countDone(),
+        currentTotalPositions: totalPositions,
+        error: null,
+      },
+      true,
+    );
 
-    for (let ply = 0; ply <= replay.totalPlies; ply += 1) {
+    for (let ply = 0; ply <= prepared.totalPlies; ply += 1) {
       if (positions[ply]) {
         continue;
       }
@@ -660,7 +875,7 @@ export class GameAnalysisCoordinator {
         return 'preempted';
       }
 
-      const plyObj = replay.plies[ply];
+      const plyObj = prepared.plySteps[ply];
       if (!plyObj) continue;
 
       const sendNewGame = this.lastEngineGameUrl !== game.url;
@@ -668,7 +883,11 @@ export class GameAnalysisCoordinator {
 
       const t0 = this.now();
       const stepRes = await this.runSingleEnginePosition({
-        positionCommand: buildUciPositionCommand(replay, ply),
+        positionCommand: buildUciCommandFromSteps(
+          prepared.initialFen,
+          prepared.plySteps,
+          ply,
+        ),
         fen: plyObj.fen,
         turn: plyObj.turn,
         depth: SAVED_LABEL_DEPTH,
@@ -712,23 +931,34 @@ export class GameAnalysisCoordinator {
       };
 
       const isComplete = countDone() >= totalPositions;
-      const partialOrDoneRecord = buildRecord(isComplete);
+      const partialOrDoneRecord = isComplete
+        ? await buildCompleteRecord()
+        : buildBaseRecord(false);
+      if (!partialOrDoneRecord) {
+        return 'preempted';
+      }
+
       const stillValid = await persistSafely(partialOrDoneRecord);
       if (!stillValid) {
         return 'preempted';
       }
 
-      this.deps.onRecordUpdated(partialOrDoneRecord);
-      if (isComplete) {
-        this.recomputeDurationStats();
+      // Queue updates UI state only when the full game finishes; opened game updates live.
+      if (priority === 'opened_game' || isComplete) {
+        this.deps.onRecordUpdated(partialOrDoneRecord);
       }
-      this.emitStatus({
-        mode: priority,
-        activeGameUrl: game.url,
-        activeOpponent: game.opponentUsername,
-        currentDonePositions: countDone(),
-        currentTotalPositions: totalPositions,
-      });
+      const durationPatch = isComplete ? this.recomputeDurationStats(false) : {};
+      this.emitStatus(
+        {
+          mode: priority,
+          activeGameUrl: game.url,
+          activeOpponent: game.opponentUsername,
+          currentDonePositions: countDone(),
+          currentTotalPositions: totalPositions,
+          ...durationPatch,
+        },
+        isComplete,
+      );
     }
 
     return 'done';

@@ -8,14 +8,15 @@ import { pickKnightMascotSummaryLine } from '../chess/commentary';
 import type { ChessGameSummary } from '../chess/games';
 import { computeGameRatingChange } from '../chess/ratings';
 import { MOVE_BADGE_META, MoveBadge } from '../components/MoveBadge';
-import type { AnalysisCoordinatorStatus } from '../services/analysisCoordinator';
+import type { GameAnalysisCoordinator } from '../services/analysisCoordinator';
+import { useCoordinatorStatus } from '../services/useCoordinatorStatus';
 import { publicAssetUrl } from '../utils/assets';
 
 interface GameSummaryScreenProps {
   readonly game: ChessGameSummary;
   readonly allGames: readonly ChessGameSummary[];
   readonly cachedRecord: CachedGameAnalysisRecord | null;
-  readonly queueStatus: AnalysisCoordinatorStatus;
+  readonly coordinator: GameAnalysisCoordinator;
   readonly isLoadingPgn: boolean;
   readonly pgnError: string | null;
   readonly onReviewGame: () => void;
@@ -49,11 +50,54 @@ function formatRatingDelta(delta: number | null): string {
   return String(delta);
 }
 
+function SummaryQueueProgress({
+  gameUrl,
+  cachedRecord,
+  coordinator,
+}: {
+  readonly gameUrl: string;
+  readonly cachedRecord: CachedGameAnalysisRecord | null;
+  readonly coordinator: GameAnalysisCoordinator;
+}) {
+  const queueStatus = useCoordinatorStatus(coordinator);
+  const donePositions =
+    cachedRecord && !cachedRecord.isComplete
+      ? Object.keys(cachedRecord.positions).length
+      : queueStatus.activeGameUrl === gameUrl
+        ? queueStatus.currentDonePositions
+        : 0;
+  const totalPositions =
+    cachedRecord?.totalPlies && cachedRecord.totalPlies > 0
+      ? cachedRecord.totalPlies + 1
+      : queueStatus.activeGameUrl === gameUrl
+        ? queueStatus.currentTotalPositions
+        : 0;
+  const progressPct =
+    totalPositions > 0
+      ? Math.min(99, Math.round((donePositions / totalPositions) * 100))
+      : 8;
+
+  return (
+    <div className="game-summary-progress" role="status">
+      <div className="queue-card-top">
+        <span className="queue-title">
+          Analysing depth 12
+          {totalPositions > 0 ? ` (${donePositions}/${totalPositions})` : '…'}
+        </span>
+        <span className="analyse-ply-counter">{progressPct}%</span>
+      </div>
+      <div className="queue-progress-track" aria-hidden="true">
+        <div className="queue-progress-fill" style={{ width: `${progressPct}%` }} />
+      </div>
+    </div>
+  );
+}
+
 export function GameSummaryScreen({
   game,
   allGames,
   cachedRecord,
-  queueStatus,
+  coordinator,
   isLoadingPgn,
   pgnError,
   onReviewGame,
@@ -84,25 +128,6 @@ export function GameSummaryScreen({
   const mySummary = isPlayerWhite ? whiteSummary : blackSummary;
   const myRatingDelta = computeGameRatingChange(game, allGames);
   const isComplete = Boolean(cachedRecord?.isComplete);
-
-  const donePositions =
-    cachedRecord && !cachedRecord.isComplete
-      ? Object.keys(cachedRecord.positions).length
-      : queueStatus.activeGameUrl === game.url
-        ? queueStatus.currentDonePositions
-        : 0;
-  const totalPositions =
-    cachedRecord?.totalPlies && cachedRecord.totalPlies > 0
-      ? cachedRecord.totalPlies + 1
-      : queueStatus.activeGameUrl === game.url
-        ? queueStatus.currentTotalPositions
-        : 0;
-  const progressPct =
-    isComplete
-      ? 100
-      : totalPositions > 0
-        ? Math.min(99, Math.round((donePositions / totalPositions) * 100))
-        : 8;
 
   const winnerHeading =
     game.outcome === 'win'
@@ -196,18 +221,11 @@ export function GameSummaryScreen({
             </button>
           </div>
         ) : !isComplete ? (
-          <div className="game-summary-progress" role="status">
-            <div className="queue-card-top">
-              <span className="queue-title">
-                Analysing depth 12
-                {totalPositions > 0 ? ` (${donePositions}/${totalPositions})` : '…'}
-              </span>
-              <span className="analyse-ply-counter">{progressPct}%</span>
-            </div>
-            <div className="queue-progress-track" aria-hidden="true">
-              <div className="queue-progress-fill" style={{ width: `${progressPct}%` }} />
-            </div>
-          </div>
+          <SummaryQueueProgress
+            gameUrl={game.url}
+            cachedRecord={cachedRecord}
+            coordinator={coordinator}
+          />
         ) : null}
 
         {/* Knight Mascot Funny Bubble */}

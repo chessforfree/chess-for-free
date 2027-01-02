@@ -670,5 +670,181 @@ describe('GameAnalysisCoordinator', () => {
 
     coord.dispose();
   });
+
+  it('saves partial queued games to IDB without calling onRecordUpdated until complete, while opened_game updates live', async () => {
+    const pgn = '1. e4 e5 2. Nf3 *'; // 4 positions: ply 0, 1, 2, 3
+    const gQueue = makeGame('https://www.chess.com/game/live/q1', 1000, 'QueueOpp');
+    const gOpened = makeGame('https://www.chess.com/game/live/o1', 2000, 'OpenOpp');
+
+    const engine = new MockCoordinatorEngine();
+    engine.autoResponder = (req) => {
+      req.onComplete({
+        depth: req.depth,
+        lines: [],
+        bestMoveUci: null,
+        bestMoveFrom: null,
+        bestMoveTo: null,
+        isFinal: true,
+        timedOut: false,
+      });
+    };
+
+    const savedUrls: Array<{ url: string; isComplete: boolean }> = [];
+    const uiUpdated: Array<{ url: string; isComplete: boolean }> = [];
+
+    const coord = new GameAnalysisCoordinator({
+      engine,
+      loadPgn: async () => pgn,
+      loadOpenings: async () => createOpeningsBook({}),
+      saveAnalysis: async (rec) => {
+        savedUrls.push({ url: rec.url, isComplete: rec.isComplete });
+      },
+      onRecordUpdated: (rec) => {
+        uiUpdated.push({ url: rec.url, isComplete: rec.isComplete });
+      },
+      onStatusChanged: () => undefined,
+    });
+
+    // 1. Run as background queue -> 4 saves to IDB, ONLY 1 onRecordUpdated (when isComplete === true)
+    coord.setGamesAndAnalyses([gQueue], new Map());
+    await vi.waitFor(() => {
+      expect(uiUpdated.some((u) => u.url === gQueue.url && u.isComplete)).toBe(true);
+    });
+    const queueSaves = savedUrls.filter((s) => s.url === gQueue.url);
+    const queueUiUpdates = uiUpdated.filter((u) => u.url === gQueue.url);
+    expect(queueSaves).toHaveLength(4);
+    expect(queueUiUpdates).toHaveLength(1);
+    expect(queueUiUpdates[0]?.isComplete).toBe(true);
+
+    // 2. Run as opened_game -> updates UI live on every ply (4 updates)
+    coord.setGamesAndAnalyses([gQueue, gOpened], new Map([[gQueue.url, {
+      url: gQueue.url,
+      analysisVersion: ANALYSIS_VERSION,
+      depth: 12,
+      totalPlies: 3,
+      isStandardStart: true,
+      positions: {},
+      pliesMeta: {},
+      activeElapsedMs: 1,
+      isComplete: true,
+      updatedAt: 1,
+    }]]));
+    coord.setContext({
+      isAnalyseActive: true,
+      openedGame: gOpened,
+      openedGamePgn: pgn,
+      isTabHidden: false,
+      queuePaused: false,
+    });
+    await vi.waitFor(() => {
+      expect(uiUpdated.filter((u) => u.url === gOpened.url && u.isComplete)).toHaveLength(1);
+    });
+    expect(uiUpdated.filter((u) => u.url === gOpened.url)).toHaveLength(4);
+
+    coord.dispose();
+  });
+
+  it('throttles status progress updates to at most twice per second (500ms) and notifies subscribers', async () => {
+    const pgn = '1. e4 e5 2. Nf3 Nc6 3. Bb5 *'; // 6 positions
+    const g = makeGame('https://www.chess.com/game/live/throttle', 1000, 'ThrottleOpp');
+
+    let fakeNow = 1000;
+    const engine = new MockCoordinatorEngine();
+    engine.autoResponder = (req) => {
+      // Advance clock by only 100ms per position -> plies 1,2,3,4 fall within 500ms window
+      fakeNow += 100;
+      req.onComplete({
+        depth: req.depth,
+        lines: [],
+        bestMoveUci: null,
+        bestMoveFrom: null,
+        bestMoveTo: null,
+        isFinal: true,
+        timedOut: false,
+      });
+    };
+
+    const statuses: AnalysisCoordinatorStatus[] = [];
+    const listenerCalls = vi.fn();
+
+    const coord = new GameAnalysisCoordinator({
+      engine,
+      loadPgn: async () => pgn,
+      loadOpenings: async () => createOpeningsBook({}),
+      saveAnalysis: async () => undefined,
+      onRecordUpdated: () => undefined,
+      onStatusChanged: (s) => statuses.push(s),
+      now: () => fakeNow,
+    });
+    const unsubscribe = coord.subscribeStatus(listenerCalls);
+
+    coord.setGamesAndAnalyses([g], new Map());
+    await vi.waitFor(() => {
+      expect(statuses.some((s) => s.mode === 'idle' && s.activeGameUrl === null && statuses.length > 1)).toBe(true);
+    });
+
+    // Progress updates during active game (mode === 'queue', same url) should skip intermediate 100ms ticks
+    const queueProgressTicks = statuses.filter(
+      (s) => s.mode === 'queue' && s.activeGameUrl === g.url,
+    );
+    // Initial 0/6 + maybe 1 tick after >= 500ms + final 6/6 completion flush -> strictly fewer than 7 ticks (0..6)
+    expect(queueProgressTicks.length).toBeLessThanOrEqual(3);
+    expect(listenerCalls.mock.calls.length).toBe(statuses.length);
+
+    unsubscribe();
+    coord.dispose();
+  });
+
+  it('pauses queue during interaction and resumes after idle without clearing manual initialQueuePaused', async () => {
+    const pgn = '1. e4 e5 *';
+    const g = makeGame('https://www.chess.com/game/live/pause-check', 1000, 'PauseOpp');
+
+    const engine = new MockCoordinatorEngine();
+    const coord = new GameAnalysisCoordinator({
+      engine,
+      initialQueuePaused: true,
+      loadPgn: async () => pgn,
+      loadOpenings: async () => createOpeningsBook({}),
+      saveAnalysis: async () => undefined,
+      onRecordUpdated: () => undefined,
+      onStatusChanged: () => undefined,
+    });
+
+    expect(coord.getStatus().queuePaused).toBe(true);
+    expect(coord.getStatus().mode).toBe('paused');
+
+    coord.setGamesAndAnalyses([g], new Map());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(engine.requests).toHaveLength(0);
+
+    // Interaction pause + release must NOT unpause manual pause
+    coord.setInteractionPaused(true);
+    coord.setInteractionPaused(false);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(coord.getStatus().queuePaused).toBe(true);
+    expect(engine.requests).toHaveLength(0);
+
+    // Unpause manually -> queue starts, then interaction pause stops active queue step
+    coord.setContext({
+      isAnalyseActive: false,
+      openedGame: null,
+      openedGamePgn: null,
+      isTabHidden: false,
+      queuePaused: false,
+    });
+    await vi.waitFor(() => expect(engine.requests).toHaveLength(1));
+
+    coord.setInteractionPaused(true);
+    expect(coord.getStatus().mode).toBe('paused');
+    expect(coord.getStatus().interactionPaused).toBe(true);
+    expect(coord.getStatus().queuePaused).toBe(false);
+    expect(engine.stoppedCount).toBeGreaterThanOrEqual(1);
+
+    // Releasing interaction pause resumes the queue
+    coord.setInteractionPaused(false);
+    await vi.waitFor(() => expect(engine.requests.length).toBeGreaterThanOrEqual(2));
+
+    coord.dispose();
+  });
 });
 

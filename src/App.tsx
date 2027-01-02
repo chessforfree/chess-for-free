@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import {
+  ANALYSIS_VERSION,
   derivePlayerGameSummary,
   type CachedGameAnalysisRecord,
-  type PlayerGameAnalysisSummary,
 } from './chess/classification';
+import {
+  reconcileSummaryCache,
+  type SummaryCacheEntry,
+} from './chess/summaryCache';
 import {
   extractArchiveLabel,
   splitGamesAndPgns,
@@ -14,8 +18,13 @@ import { loadOpeningsBook } from './chess/openings';
 import {
   GameAnalysisCoordinator,
   recalculateStaleAnalysisRecords,
-  type AnalysisCoordinatorStatus,
 } from './services/analysisCoordinator';
+import {
+  createClassificationProcessor,
+  yieldToMainThread,
+  type ClassificationProcessor,
+} from './services/classificationWorkerClient';
+import { createInteractionPauseController } from './services/interactionPause';
 import {
   ChessComApiError,
   fetchArchiveMonth,
@@ -40,6 +49,7 @@ import {
   getCachedProfile,
   saveCachedAnalysis,
   saveCachedProfile,
+  streamCachedAnalyses,
   streamCachedMonths,
   type CachedMonthRecord,
 } from './state/db';
@@ -80,28 +90,20 @@ import type { PieceSetId } from './components/pieceAssets';
 import { BottomBar, type NavTab } from './components/BottomBar';
 import { Footer } from './components/Footer';
 import { Header } from './components/Header';
-import { AnalyseScreen } from './screens/AnalyseScreen';
-import { GameSummaryScreen } from './screens/GameSummaryScreen';
 import { GamesScreen } from './screens/GamesScreen';
 import { HomeScreen } from './screens/HomeScreen';
 import { InsightsScreen } from './screens/InsightsScreen';
-import { SettingsScreen } from './screens/SettingsScreen';
 import { StartScreen } from './screens/StartScreen';
 
-const INITIAL_QUEUE_STATUS: AnalysisCoordinatorStatus = {
-  mode: 'idle',
-  activeGameUrl: null,
-  activeOpponent: null,
-  currentDonePositions: 0,
-  currentTotalPositions: 0,
-  queuePaused: false,
-  isAnalyseActive: false,
-  isTabHidden: false,
-  lastGameDurationMs: null,
-  averageGameDurationMs: null,
-  error: null,
-  notice: null,
-};
+const AnalyseScreen = lazy(() =>
+  import('./screens/AnalyseScreen').then((m) => ({ default: m.AnalyseScreen })),
+);
+const GameSummaryScreen = lazy(() =>
+  import('./screens/GameSummaryScreen').then((m) => ({ default: m.GameSummaryScreen })),
+);
+const SettingsScreen = lazy(() =>
+  import('./screens/SettingsScreen').then((m) => ({ default: m.SettingsScreen })),
+);
 
 export function App() {
   const [themePreference, setThemePreference] = useState<ThemePreference>(() =>
@@ -184,8 +186,8 @@ export function App() {
     Map<string, CachedGameAnalysisRecord>
   >(() => new Map());
   const analysesByUrlRef = useRef<Map<string, CachedGameAnalysisRecord>>(new Map());
-  const [queueStatus, setQueueStatus] =
-    useState<AnalysisCoordinatorStatus>(INITIAL_QUEUE_STATUS);
+  const summaryCacheRef = useRef<Map<string, SummaryCacheEntry>>(new Map());
+  const startupGenerationRef = useRef(0);
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const didBootRestoreRef = useRef(false);
@@ -198,6 +200,11 @@ export function App() {
   const memoryPgnsRef = useRef<Map<string, string>>(new Map());
   const pgnLoaderRef = useRef(createLatestPgnLoader());
 
+  const classificationProcessorRef = useRef<ClassificationProcessor | null>(null);
+  if (!classificationProcessorRef.current) {
+    classificationProcessorRef.current = createClassificationProcessor();
+  }
+
   const coordinatorRef = useRef<GameAnalysisCoordinator | null>(null);
   if (!coordinatorRef.current) {
     const engine = new StockfishEngineController({
@@ -208,6 +215,8 @@ export function App() {
     });
     coordinatorRef.current = new GameAnalysisCoordinator({
       engine,
+      processor: classificationProcessorRef.current,
+      initialQueuePaused: loadQueuePausedPreference(),
       loadPgn: async (game) => {
         const mem = memoryPgnsRef.current.get(game.url);
         if (mem) return mem;
@@ -250,18 +259,21 @@ export function App() {
           return next;
         });
       },
-      onStatusChanged: (nextStatus) => {
-        setQueueStatus(nextStatus);
-      },
+      onStatusChanged: () => undefined,
     });
   }
 
   useEffect(() => {
     const coord = coordinatorRef.current;
+    const processor = classificationProcessorRef.current;
     return () => {
       coord?.dispose();
       if (coordinatorRef.current === coord) {
         coordinatorRef.current = null;
+      }
+      processor?.dispose();
+      if (classificationProcessorRef.current === processor) {
+        classificationProcessorRef.current = null;
       }
     };
   }, []);
@@ -274,20 +286,134 @@ export function App() {
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, []);
 
-  // Load saved analysis records from IndexedDB on startup & recalculate if version changed
+  // Pause background queue while touching or scrolling; resume after idle
+  useEffect(() => {
+    let lastUnpausedAt = 0;
+    const controller = createInteractionPauseController({
+      idleMs: 2500,
+      onPausedChange: (paused) => {
+        if (!paused) {
+          lastUnpausedAt = performance.now();
+        }
+        coordinatorRef.current?.setInteractionPaused(paused);
+      },
+    });
+    const onTouchStart = (e: TouchEvent) =>
+      controller.setTouching(e.touches ? e.touches.length > 0 : true);
+    const onTouchMove = () => controller.notifyActivity();
+    const onTouchEnd = (e: TouchEvent) =>
+      controller.setTouching(e.touches ? e.touches.length > 0 : false);
+    const onPointerDown = () => controller.notifyActivity();
+    const onScroll = () => {
+      if (performance.now() - lastUnpausedAt < 250) {
+        return;
+      }
+      controller.notifyActivity();
+    };
+    const onWheel = () => controller.notifyActivity();
+
+    const opts: AddEventListenerOptions = { passive: true, capture: true };
+    window.addEventListener('touchstart', onTouchStart, opts);
+    window.addEventListener('touchmove', onTouchMove, opts);
+    window.addEventListener('touchend', onTouchEnd, opts);
+    window.addEventListener('touchcancel', onTouchEnd, opts);
+    window.addEventListener('pointerdown', onPointerDown, opts);
+    window.addEventListener('scroll', onScroll, opts);
+    window.addEventListener('wheel', onWheel, opts);
+
+    return () => {
+      window.removeEventListener('touchstart', onTouchStart, opts);
+      window.removeEventListener('touchmove', onTouchMove, opts);
+      window.removeEventListener('touchend', onTouchEnd, opts);
+      window.removeEventListener('touchcancel', onTouchEnd, opts);
+      window.removeEventListener('pointerdown', onPointerDown, opts);
+      window.removeEventListener('scroll', onScroll, opts);
+      window.removeEventListener('wheel', onWheel, opts);
+      controller.dispose();
+    };
+  }, []);
+
+  // Load saved analysis records from IndexedDB on startup & upgrade stale ones off main thread
   useEffect(() => {
     let active = true;
+    const startupGen = startupGenerationRef.current;
+    const isCancelled = () => !active || startupGen !== startupGenerationRef.current;
+
     void (async () => {
-      const res = await getAllCachedAnalyses();
-      if (!active) return;
+      const stale: CachedGameAnalysisRecord[] = [];
+      const res = await streamCachedAnalyses({
+        batchSize: 25,
+        isCancelled,
+        onBatch: async (batch) => {
+          const freshSlice: CachedGameAnalysisRecord[] = [];
+          for (const rec of batch) {
+            if (rec.analysisVersion >= ANALYSIS_VERSION) {
+              freshSlice.push(rec);
+            } else {
+              stale.push(rec);
+            }
+          }
+          if (stale.length > 0) {
+            coordinatorRef.current?.setPendingUpgradeUrls(stale.map((r) => r.url));
+          }
+          const FRESH_SUB_CHUNK = 10;
+          for (let i = 0; i < freshSlice.length; i += FRESH_SUB_CHUNK) {
+            if (isCancelled()) return;
+            const part = freshSlice.slice(i, i + FRESH_SUB_CHUNK);
+            for (const rec of part) {
+              analysesByUrlRef.current.set(rec.url, rec);
+            }
+            setAnalysesByUrl(new Map(analysesByUrlRef.current));
+            if (i + FRESH_SUB_CHUNK < freshSlice.length) {
+              await yieldToMainThread();
+            }
+          }
+        },
+      });
+      if (isCancelled()) return;
       if (!res.ok && res.notice) {
         setCacheNotice(res.notice);
         return;
       }
-      if (!res.value) return;
 
-      const hydrated = await recalculateStaleAnalysisRecords({
-        records: res.value,
+      coordinatorRef.current?.setGamesAndAnalyses(
+        gamesRef.current,
+        new Map(analysesByUrlRef.current),
+      );
+
+      if (stale.length === 0) {
+        return;
+      }
+
+      const pendingBatch: CachedGameAnalysisRecord[] = [];
+      let flushTimer: ReturnType<typeof setTimeout> | null = null;
+      const flushUpgradeBatch = () => {
+        if (flushTimer !== null) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        if (pendingBatch.length === 0 || isCancelled()) {
+          pendingBatch.length = 0;
+          return;
+        }
+        const batch = pendingBatch.splice(0, pendingBatch.length);
+        for (const rec of batch) {
+          analysesByUrlRef.current.set(rec.url, rec);
+        }
+        setAnalysesByUrl((prev) => {
+          const next = new Map(prev);
+          for (const rec of batch) {
+            next.set(rec.url, rec);
+          }
+          return next;
+        });
+        coordinatorRef.current?.applyUpgradedRecords(batch);
+      };
+
+      await recalculateStaleAnalysisRecords({
+        records: stale,
+        processor: classificationProcessorRef.current ?? undefined,
+        isCancelled,
         loadPgn: async (url) => {
           const mem = memoryPgnsRef.current.get(url);
           if (mem) return mem;
@@ -306,12 +432,21 @@ export function App() {
           await deleteCachedAnalysis(url);
         },
         nowMs: Date.now(),
+        onRecordUpgraded: (upgraded) => {
+          if (isCancelled()) return;
+          pendingBatch.push(upgraded);
+          if (pendingBatch.length >= 5) {
+            flushUpgradeBatch();
+          } else if (flushTimer === null) {
+            flushTimer = setTimeout(flushUpgradeBatch, 500);
+          }
+        },
       });
-      if (!active) return;
 
-      analysesByUrlRef.current = hydrated;
-      setAnalysesByUrl(hydrated);
-      coordinatorRef.current?.setGamesAndAnalyses(gamesRef.current, hydrated);
+      flushUpgradeBatch();
+      if (!isCancelled()) {
+        coordinatorRef.current?.setPendingUpgradeUrls([]);
+      }
     })();
     return () => {
       active = false;
@@ -347,14 +482,14 @@ export function App() {
   ]);
 
   const summariesByUrl = useMemo(() => {
-    const map = new Map<string, PlayerGameAnalysisSummary>();
-    for (const g of games) {
-      const rec = analysesByUrl.get(g.url);
-      if (rec) {
-        map.set(g.url, derivePlayerGameSummary(rec, g.playerColor));
-      }
-    }
-    return map;
+    const res = reconcileSummaryCache(
+      summaryCacheRef.current,
+      games,
+      analysesByUrl,
+      derivePlayerGameSummary,
+    );
+    summaryCacheRef.current = res.cache;
+    return res.summariesByUrl;
   }, [games, analysesByUrl]);
 
   const rebuildFlatGames = useCallback(() => {
@@ -796,6 +931,7 @@ export function App() {
     setIsOfflineError(false);
 
     if (deleteCurrentAccountData && activeUsername) {
+      startupGenerationRef.current += 1;
       await coordinatorRef.current?.stopAndClearAll();
       const remaining = removeSavedAccount(activeUsername);
       setSavedAccounts(remaining);
@@ -826,7 +962,8 @@ export function App() {
     setErrorMessage(null);
     setIsOfflineError(false);
 
-    // Stop queue & engine FIRST so nothing writes back after IndexedDB wipe
+    // Stop upgrades, queue, and engine FIRST so nothing writes back after IndexedDB wipe
+    startupGenerationRef.current += 1;
     await coordinatorRef.current?.stopAndClearAll();
 
     clearAllSavedData();
@@ -874,7 +1011,7 @@ export function App() {
             profile={profile}
             games={games}
             summariesByUrl={summariesByUrl}
-            queueStatus={queueStatus}
+            coordinator={coordinatorRef.current!}
             isLoading={isLoading}
             loadingProgress={loadingProgress}
             statusMessage={statusMessage}
@@ -902,7 +1039,7 @@ export function App() {
               game={analyseState.selectedGame}
               allGames={games}
               cachedRecord={analysesByUrl.get(analyseState.selectedGame.url) ?? null}
-              queueStatus={queueStatus}
+              coordinator={coordinatorRef.current!}
               isLoadingPgn={analyseState.isLoadingPgn}
               pgnError={analyseState.pgnError}
               onReviewGame={() => setAnalyseView('board')}
@@ -932,7 +1069,6 @@ export function App() {
             defaultMaxDepth={defaultMaxDepth}
             isActiveScreen={isBoardViewActive}
             coordinator={coordinatorRef.current!}
-            queueStatus={queueStatus}
             gameSummary={
               analyseState.selectedGame
                 ? summariesByUrl.get(analyseState.selectedGame.url) ?? null
@@ -965,7 +1101,7 @@ export function App() {
             displayUsername={displayUsername}
             games={games}
             summariesByUrl={summariesByUrl}
-            queueStatus={queueStatus}
+            coordinator={coordinatorRef.current!}
             onToggleQueuePause={handleToggleQueuePause}
             onOpenGameAtPly={(game, ply) => void loadPgnForGame(game, ply, false)}
             onGoToGames={() => setActiveTab('games')}
@@ -983,7 +1119,7 @@ export function App() {
             games={games}
             summariesByUrl={summariesByUrl}
             analysesByUrl={analysesByUrl}
-            queueStatus={queueStatus}
+            coordinator={coordinatorRef.current!}
             onGoToGames={() => setActiveTab('games')}
             onGoToStart={() => {
               setErrorMessage(null);
@@ -1040,7 +1176,15 @@ export function App() {
       />
 
       <main className="app-main">
-        {renderMainContent()}
+        <Suspense
+          fallback={
+            <section className="card placeholder-card">
+              <p>Loading…</p>
+            </section>
+          }
+        >
+          {renderMainContent()}
+        </Suspense>
         {!isBoardViewActive && <Footer />}
       </main>
 

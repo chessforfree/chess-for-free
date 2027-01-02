@@ -3,7 +3,8 @@ import { BarChart3 } from 'lucide-react';
 import type { CachedGameAnalysisRecord, PlayerGameAnalysisSummary } from '../chess/classification';
 import type { ChessGameSummary } from '../chess/games';
 import { computePlayerInsights } from '../chess/insights';
-import type { AnalysisCoordinatorStatus } from '../services/analysisCoordinator';
+import type { GameAnalysisCoordinator } from '../services/analysisCoordinator';
+import { useCoordinatorStatus } from '../services/useCoordinatorStatus';
 
 interface InsightsScreenProps {
   readonly activeUsername: string | null;
@@ -11,9 +12,31 @@ interface InsightsScreenProps {
   readonly games: readonly ChessGameSummary[];
   readonly summariesByUrl: ReadonlyMap<string, PlayerGameAnalysisSummary>;
   readonly analysesByUrl: ReadonlyMap<string, CachedGameAnalysisRecord>;
-  readonly queueStatus: AnalysisCoordinatorStatus;
+  readonly coordinator: GameAnalysisCoordinator;
   readonly onGoToGames: () => void;
   readonly onGoToStart: () => void;
+}
+
+function InsightsLiveStatus({
+  coordinator,
+  variant,
+}: {
+  readonly coordinator: GameAnalysisCoordinator;
+  readonly variant: 'empty' | 'inline';
+}) {
+  const queueStatus = useCoordinatorStatus(coordinator);
+  if (variant === 'empty') {
+    return (
+      <>
+        {queueStatus.mode === 'queue' && queueStatus.activeOpponent
+          ? ` Currently analysing game vs ${queueStatus.activeOpponent} (${queueStatus.currentDonePositions}/${queueStatus.currentTotalPositions})...`
+          : ' Open Home or wait for background analysis to finish your first game.'}
+      </>
+    );
+  }
+  return queueStatus.mode === 'queue' && queueStatus.activeOpponent ? (
+    <>{` · Analysing vs ${queueStatus.activeOpponent}`}</>
+  ) : null;
 }
 
 export function InsightsScreen({
@@ -22,7 +45,7 @@ export function InsightsScreen({
   games,
   summariesByUrl,
   analysesByUrl,
-  queueStatus,
+  coordinator,
   onGoToGames,
   onGoToStart,
 }: InsightsScreenProps) {
@@ -50,9 +73,7 @@ export function InsightsScreen({
         <h1>Insights</h1>
         <p>
           Based on 0 of {insights.totalGamesCount} analysed games.
-          {queueStatus.mode === 'queue' && queueStatus.activeOpponent
-            ? ` Currently analysing game vs ${queueStatus.activeOpponent} (${queueStatus.currentDonePositions}/${queueStatus.currentTotalPositions})...`
-            : ' Open Home or wait for background analysis to finish your first game.'}
+          <InsightsLiveStatus coordinator={coordinator} variant="empty" />
         </p>
         <button type="button" className="btn btn-primary" onClick={onGoToGames}>
           Browse Games
@@ -98,9 +119,7 @@ export function InsightsScreen({
         </div>
         <p className="home-subnote">
           Based on {insights.analysedCount} of {insights.totalGamesCount} analysed games
-          {queueStatus.mode === 'queue' && queueStatus.activeOpponent
-            ? ` · Analysing vs ${queueStatus.activeOpponent}`
-            : ''}
+          <InsightsLiveStatus coordinator={coordinator} variant="inline" />
         </p>
       </div>
 

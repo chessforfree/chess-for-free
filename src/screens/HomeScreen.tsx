@@ -15,14 +15,15 @@ import {
 } from '../chess/ratings';
 import { MoveBadge } from '../components/MoveBadge';
 import { RatingProgressChart } from '../components/RatingProgressChart';
-import type { AnalysisCoordinatorStatus } from '../services/analysisCoordinator';
+import type { GameAnalysisCoordinator } from '../services/analysisCoordinator';
+import { useCoordinatorStatus } from '../services/useCoordinatorStatus';
 
 interface HomeScreenProps {
   readonly activeUsername: string | null;
   readonly displayUsername: string | null;
   readonly games: readonly ChessGameSummary[];
   readonly summariesByUrl: ReadonlyMap<string, PlayerGameAnalysisSummary>;
-  readonly queueStatus: AnalysisCoordinatorStatus;
+  readonly coordinator: GameAnalysisCoordinator;
   readonly onToggleQueuePause: () => void;
   readonly onOpenGameAtPly: (game: ChessGameSummary, initialPly: number) => void;
   readonly onGoToGames: () => void;
@@ -63,12 +64,86 @@ function formatSignedDelta(delta: number | null): string {
   return String(delta);
 }
 
+function HomeQueueCard({
+  totalGames,
+  analysedCount,
+  coordinator,
+  onToggleQueuePause,
+}: {
+  readonly totalGames: number;
+  readonly analysedCount: number;
+  readonly coordinator: GameAnalysisCoordinator;
+  readonly onToggleQueuePause: () => void;
+}) {
+  const queueStatus = useCoordinatorStatus(coordinator);
+  const progressPct = totalGames > 0 ? Math.round((analysedCount / totalGames) * 100) : 0;
+
+  let queueLabel = 'Queue idle';
+  if (totalGames > 0 && analysedCount >= totalGames) {
+    queueLabel = 'All games analysed (depth 12)';
+  } else if (queueStatus.queuePaused) {
+    queueLabel = 'Background queue paused';
+  } else if (queueStatus.interactionPaused && queueStatus.mode === 'paused') {
+    queueLabel = 'Paused while scrolling…';
+  } else if (queueStatus.mode === 'queue') {
+    queueLabel = queueStatus.activeOpponent
+      ? `Analysing vs ${queueStatus.activeOpponent} (${queueStatus.currentDonePositions}/${queueStatus.currentTotalPositions})`
+      : 'Analysing newest games…';
+  } else if (queueStatus.mode === 'opened_game' || queueStatus.mode === 'live') {
+    queueLabel = 'Paused while viewing Analyse';
+  } else if (totalGames > 0) {
+    queueLabel = 'Preparing next game…';
+  }
+
+  return (
+    <div className="card queue-card" role="status" aria-label="Background analysis queue">
+      <div className="queue-card-top">
+        <span className="queue-title">{queueLabel}</span>
+        {analysedCount < totalGames && (
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={onToggleQueuePause}
+          >
+            {queueStatus.queuePaused ? <Play size={14} /> : <Pause size={14} />}
+            <span>{queueStatus.queuePaused ? 'Resume' : 'Pause'}</span>
+          </button>
+        )}
+      </div>
+
+      <div className="queue-progress-track" aria-hidden="true">
+        <div className="queue-progress-fill" style={{ width: `${progressPct}%` }} />
+      </div>
+
+      <div className="queue-meta-row">
+        <span>
+          {analysedCount} / {totalGames} complete
+        </span>
+        {queueStatus.lastGameDurationMs !== null && (
+          <span>
+            Last: {formatDurationSeconds(queueStatus.lastGameDurationMs)}
+            {queueStatus.averageGameDurationMs !== null
+              ? ` · Avg: ${formatDurationSeconds(queueStatus.averageGameDurationMs)}/game`
+              : ''}
+          </span>
+        )}
+      </div>
+
+      {queueStatus.notice && (
+        <p className="home-subnote" role="alert" style={{ marginTop: '4px' }}>
+          {queueStatus.notice}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function HomeScreen({
   activeUsername,
   displayUsername,
   games,
   summariesByUrl,
-  queueStatus,
+  coordinator,
   onToggleQueuePause,
   onOpenGameAtPly,
   onGoToGames,
@@ -164,22 +239,6 @@ export function HomeScreen({
 
   const totalGames = stats.totalGames;
   const analysedCount = stats.analysedCount;
-  const progressPct = totalGames > 0 ? Math.round((analysedCount / totalGames) * 100) : 0;
-
-  let queueLabel = 'Queue idle';
-  if (totalGames > 0 && analysedCount >= totalGames) {
-    queueLabel = 'All games analysed (depth 12)';
-  } else if (queueStatus.queuePaused) {
-    queueLabel = 'Background queue paused';
-  } else if (queueStatus.mode === 'queue') {
-    queueLabel = queueStatus.activeOpponent
-      ? `Analysing vs ${queueStatus.activeOpponent} (${queueStatus.currentDonePositions}/${queueStatus.currentTotalPositions})`
-      : 'Analysing newest games…';
-  } else if (queueStatus.mode === 'opened_game' || queueStatus.mode === 'live') {
-    queueLabel = 'Paused while viewing Analyse';
-  } else if (totalGames > 0) {
-    queueLabel = 'Preparing next game…';
-  }
 
   const deltaClass =
     ratingStats.ratingChange === null
@@ -298,45 +357,12 @@ export function HomeScreen({
       </div>
 
       {totalGames > 0 && (
-        <div className="card queue-card" role="status" aria-label="Background analysis queue">
-          <div className="queue-card-top">
-            <span className="queue-title">{queueLabel}</span>
-            {analysedCount < totalGames && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={onToggleQueuePause}
-              >
-                {queueStatus.queuePaused ? <Play size={14} /> : <Pause size={14} />}
-                <span>{queueStatus.queuePaused ? 'Resume' : 'Pause'}</span>
-              </button>
-            )}
-          </div>
-
-          <div className="queue-progress-track" aria-hidden="true">
-            <div className="queue-progress-fill" style={{ width: `${progressPct}%` }} />
-          </div>
-
-          <div className="queue-meta-row">
-            <span>
-              {analysedCount} / {totalGames} complete
-            </span>
-            {queueStatus.lastGameDurationMs !== null && (
-              <span>
-                Last: {formatDurationSeconds(queueStatus.lastGameDurationMs)}
-                {queueStatus.averageGameDurationMs !== null
-                  ? ` · Avg: ${formatDurationSeconds(queueStatus.averageGameDurationMs)}/game`
-                  : ''}
-              </span>
-            )}
-          </div>
-
-          {queueStatus.notice && (
-            <p className="home-subnote" role="alert" style={{ marginTop: '4px' }}>
-              {queueStatus.notice}
-            </p>
-          )}
-        </div>
+        <HomeQueueCard
+          totalGames={totalGames}
+          analysedCount={analysedCount}
+          coordinator={coordinator}
+          onToggleQueuePause={onToggleQueuePause}
+        />
       )}
 
       <div className="home-move-grid" role="group" aria-label="Move type totals">

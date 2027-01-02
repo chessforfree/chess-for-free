@@ -22,7 +22,8 @@ import {
 import type { PlayerGameAnalysisSummary } from '../chess/classification';
 import { formatTimeControl, type ChessGameSummary } from '../chess/games';
 import { MoveBadge } from '../components/MoveBadge';
-import type { AnalysisCoordinatorStatus } from '../services/analysisCoordinator';
+import type { GameAnalysisCoordinator } from '../services/analysisCoordinator';
+import { useCoordinatorStatus } from '../services/useCoordinatorStatus';
 import type { ChessComProfile } from '../services/chesscom';
 import { publicAssetUrl } from '../utils/assets';
 
@@ -39,7 +40,7 @@ interface GamesScreenProps {
   readonly profile: ChessComProfile | null;
   readonly games: readonly ChessGameSummary[];
   readonly summariesByUrl: ReadonlyMap<string, PlayerGameAnalysisSummary>;
-  readonly queueStatus: AnalysisCoordinatorStatus;
+  readonly coordinator: GameAnalysisCoordinator;
   readonly isLoading: boolean;
   readonly loadingProgress: { readonly loadedMonths: number; readonly totalMonths: number } | null;
   readonly statusMessage: string | null;
@@ -55,15 +56,47 @@ interface GamesScreenProps {
 
 const PAGE_SIZE = 50;
 
+const GAME_DATE_FORMATTER =
+  typeof Intl !== 'undefined'
+    ? new Intl.DateTimeFormat(undefined, {
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+      })
+    : null;
+
 function formatGameDate(unixSeconds: number): string {
   if (!Number.isFinite(unixSeconds) || unixSeconds <= 0) {
     return 'Unknown date';
   }
-  return new Date(unixSeconds * 1000).toLocaleDateString(undefined, {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-  });
+  const d = new Date(unixSeconds * 1000);
+  return GAME_DATE_FORMATTER
+    ? GAME_DATE_FORMATTER.format(d)
+    : d.toLocaleDateString(undefined, {
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+      });
+}
+
+function UnanalysedGameStatus({
+  gameUrl,
+  coordinator,
+}: {
+  readonly gameUrl: string;
+  readonly coordinator: GameAnalysisCoordinator;
+}) {
+  const queueStatus = useCoordinatorStatus(coordinator);
+  const isActivelyAnalysing = queueStatus.activeGameUrl === gameUrl;
+  return (
+    <span className="game-status-unanalysed">
+      {isActivelyAnalysing && queueStatus.currentTotalPositions > 0
+        ? `Analysing (${queueStatus.currentDonePositions}/${queueStatus.currentTotalPositions})…`
+        : queueStatus.queuePaused
+          ? 'Not analysed · Queue paused'
+          : 'Not analysed · Queued'}
+    </span>
+  );
 }
 
 export function GamesScreen({
@@ -72,7 +105,7 @@ export function GamesScreen({
   profile,
   games,
   summariesByUrl,
-  queueStatus,
+  coordinator,
   isLoading,
   loadingProgress,
   statusMessage,
@@ -373,7 +406,6 @@ export function GamesScreen({
                     : 'draw';
 
               const summary = summariesByUrl.get(game.url);
-              const isActivelyAnalysing = queueStatus.activeGameUrl === game.url;
               const firstColType =
                 summary && summary.moveCounts.brilliant > 0 ? 'brilliant' : 'great';
               const thirdColType =
@@ -467,13 +499,10 @@ export function GamesScreen({
                           </div>
                         </>
                       ) : (
-                        <span className="game-status-unanalysed">
-                          {isActivelyAnalysing && queueStatus.currentTotalPositions > 0
-                            ? `Analysing (${queueStatus.currentDonePositions}/${queueStatus.currentTotalPositions})…`
-                            : queueStatus.queuePaused
-                              ? 'Not analysed · Queue paused'
-                              : 'Not analysed · Queued'}
-                        </span>
+                        <UnanalysedGameStatus
+                          gameUrl={game.url}
+                          coordinator={coordinator}
+                        />
                       )}
                     </div>
                   </div>
