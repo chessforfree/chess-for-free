@@ -61,7 +61,7 @@ export function squareToCoords(
   return { col, row };
 }
 
-function findKingSquare(chess: Chess, color: Color): Square | null {
+export function findKingSquare(chess: Chess, color: Color): Square | null {
   const board = chess.board();
   for (let r = 0; r < 8; r += 1) {
     const row = board[r];
@@ -101,7 +101,7 @@ function buildInitialPieceMap(chess: Chess): Map<Square, BoardPiece> {
   return map;
 }
 
-function clonePieceList(map: ReadonlyMap<Square, BoardPiece>): BoardPiece[] {
+export function clonePieceList(map: ReadonlyMap<Square, BoardPiece>): BoardPiece[] {
   return Array.from(map.values()).sort((a, b) => a.id.localeCompare(b.id));
 }
 
@@ -115,7 +115,7 @@ function detectCastleKind(move: Move): 'kingside' | 'queenside' | false {
   return false;
 }
 
-function detectTerminalState(chess: Chess): {
+export function detectTerminalState(chess: Chess): {
   readonly terminalOutcome: TerminalOutcome | null;
   readonly terminalReason: string | null;
 } {
@@ -143,7 +143,7 @@ function detectTerminalState(chess: Chess): {
   return { terminalOutcome: 'draw', terminalReason: 'Draw' };
 }
 
-function applyMoveToPieceMap(
+export function applyMoveToPieceMap(
   pieceMap: Map<Square, BoardPiece>,
   move: Move,
 ): {
@@ -200,7 +200,7 @@ function applyMoveToPieceMap(
   };
 }
 
-function classifyMoveSound(opts: {
+export function classifyMoveSound(opts: {
   readonly isCapture: boolean;
   readonly isCastle: 'kingside' | 'queenside' | false;
   readonly promotion: PieceSymbol | null;

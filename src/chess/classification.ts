@@ -22,6 +22,7 @@ export type MoveTypeCounts = Readonly<Record<MoveClassification, number>>;
 export interface EvaluatedMoveTopLine {
   readonly uci: string;
   readonly score: EngineScore;
+  readonly pvUcis?: readonly string[];
 }
 
 export interface StoredPositionEval {

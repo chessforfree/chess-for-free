@@ -1,4 +1,4 @@
-import { Trash2, Volume2, VolumeX } from 'lucide-react';
+import { AudioLines, Trash2, Volume2, VolumeX } from 'lucide-react';
 import { unlockAudioOnUserTap } from '../services/sound';
 import type { ThemePreference } from '../state/storage';
 
@@ -7,6 +7,8 @@ interface SettingsScreenProps {
   readonly onChangeTheme: (pref: ThemePreference) => void;
   readonly soundEnabled: boolean;
   readonly onToggleSound: () => void;
+  readonly voiceEnabled: boolean;
+  readonly onToggleVoice: () => void;
   readonly onClearData: () => void;
   readonly hasSavedData: boolean;
 }
@@ -16,6 +18,8 @@ export function SettingsScreen({
   onChangeTheme,
   soundEnabled,
   onToggleSound,
+  voiceEnabled,
+  onToggleVoice,
   onClearData,
   hasSavedData,
 }: SettingsScreenProps) {
@@ -56,6 +60,23 @@ export function SettingsScreen({
           >
             {soundEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
             <span>{soundEnabled ? 'On' : 'Off'}</span>
+          </button>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
+          <span style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
+            Spoken commentary voice (SpeechSynthesis)
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            aria-pressed={voiceEnabled}
+            onClick={() => {
+              unlockAudioOnUserTap();
+              onToggleVoice();
+            }}
+          >
+            <AudioLines size={15} />
+            <span>{voiceEnabled ? 'On' : 'Off'}</span>
           </button>
         </div>
       </div>

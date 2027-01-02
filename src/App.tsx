@@ -56,6 +56,7 @@ import {
   loadSavedAccounts,
   loadSoundPreference,
   loadThemePreference,
+  loadVoicePreference,
   removeSavedAccount,
   resolveDisplayUsername,
   resolveEffectiveTheme,
@@ -63,6 +64,7 @@ import {
   saveQueuePausedPreference,
   saveSoundPreference,
   saveThemePreference,
+  saveVoicePreference,
   upsertSavedAccount,
   type SavedAccount,
   type ThemePreference,
@@ -101,6 +103,9 @@ export function App() {
   );
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() =>
     loadSoundPreference(),
+  );
+  const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() =>
+    loadVoicePreference(),
   );
   const [queuePaused, setQueuePaused] = useState<boolean>(() =>
     loadQueuePausedPreference(),
@@ -703,6 +708,14 @@ export function App() {
     });
   };
 
+  const handleToggleVoice = () => {
+    setVoiceEnabled((prev) => {
+      const next = !prev;
+      saveVoicePreference(next);
+      return next;
+    });
+  };
+
   const handleToggleQueuePause = () => {
     setQueuePaused((prev) => {
       const next = !prev;
@@ -843,6 +856,7 @@ export function App() {
             isLoadingPgn={analyseState.isLoadingPgn}
             pgnError={analyseState.pgnError}
             soundEnabled={soundEnabled}
+            voiceEnabled={voiceEnabled}
             isActiveScreen={activeTab === 'analyse' && !showStartScreen}
             coordinator={coordinatorRef.current!}
             queueStatus={queueStatus}
@@ -851,9 +865,15 @@ export function App() {
                 ? summariesByUrl.get(analyseState.selectedGame.url) ?? null
                 : null
             }
+            cachedRecord={
+              analyseState.selectedGame
+                ? analysesByUrl.get(analyseState.selectedGame.url) ?? null
+                : null
+            }
             initialPly={initialPlyRequest.ply}
             initialPlyNonce={initialPlyRequest.nonce}
             onToggleSound={handleToggleSound}
+            onToggleVoice={handleToggleVoice}
             onRetryLoadPgn={() => {
               if (analyseState.selectedGame) {
                 void loadPgnForGame(analyseState.selectedGame, initialPlyRequest.ply);
@@ -895,6 +915,8 @@ export function App() {
             onChangeTheme={handleChangeTheme}
             soundEnabled={soundEnabled}
             onToggleSound={handleToggleSound}
+            voiceEnabled={voiceEnabled}
+            onToggleVoice={handleToggleVoice}
             onClearData={() => void handleClearSavedData()}
             hasSavedData={Boolean(activeUsername || savedAccounts.length > 0)}
           />
@@ -930,7 +952,7 @@ export function App() {
 
       <main className="app-main">
         {renderMainContent()}
-        <Footer />
+        {!isAnalyseActive && <Footer />}
       </main>
 
       <BottomBar

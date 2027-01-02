@@ -491,4 +491,110 @@ describe('GameAnalysisCoordinator', () => {
     expect(hydrated.has(staleMissingPgn.url)).toBe(false);
     expect(deleted).toHaveBeenCalledWith(staleMissingPgn.url);
   });
+
+  it('gives Priority 1 live What-if requests priority over the background queue without mutating saved analyses', async () => {
+    const gSaved = makeGame('https://www.chess.com/game/live/saved', 2000, 'SavedOpp');
+    const gQueued = makeGame('https://www.chess.com/game/live/queued', 1000, 'QueuedOpp');
+
+    const engine = new MockCoordinatorEngine();
+    const saveAnalysis = vi.fn(async () => undefined);
+    const onRecordUpdated = vi.fn();
+
+    const coord = new GameAnalysisCoordinator({
+      engine,
+      loadPgn: async () => '1. e4 e5 *',
+      loadOpenings: async () => null,
+      saveAnalysis,
+      onRecordUpdated,
+      onStatusChanged: () => undefined,
+      positionMovetimeMs: 25000,
+    });
+
+    const existingRecord: CachedGameAnalysisRecord = {
+      url: gSaved.url,
+      analysisVersion: ANALYSIS_VERSION,
+      depth: 12,
+      totalPlies: 2,
+      isStandardStart: true,
+      positions: {},
+      pliesMeta: {},
+      activeElapsedMs: 200,
+      isComplete: true,
+      updatedAt: 100,
+    };
+
+    coord.setGamesAndAnalyses([gSaved, gQueued], new Map([[gSaved.url, existingRecord]]));
+    coord.setContext({
+      isAnalyseActive: false,
+      openedGame: null,
+      openedGamePgn: null,
+      isTabHidden: false,
+      queuePaused: false,
+    });
+
+    // Background queue starts on gQueued
+    await vi.waitFor(() => expect(engine.requests).toHaveLength(1));
+    expect(coord.getStatus().mode).toBe('queue');
+
+    // Now Priority 1 live What-if request fires -> must cancel queue & stay isolated from saveAnalysis
+    const saveCallsBefore = saveAnalysis.mock.calls.length;
+    const updateCallsBefore = onRecordUpdated.mock.calls.length;
+    const onLiveComplete = vi.fn();
+
+    coord.requestLivePosition({
+      gameUrl: `${gSaved.url}#what-if`,
+      positionCommand: 'position startpos moves e2e4 c7c5',
+      fen: 'rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2',
+      turn: 'w',
+      depth: 12,
+      movetimeMs: 5000,
+      multipv: 3,
+      onUpdate: vi.fn(),
+      onComplete: onLiveComplete,
+      onError: vi.fn(),
+    });
+
+    expect(coord.getStatus().mode).toBe('live');
+    // Stale completion from preempted background queue request must NOT save or update records
+    engine.requests[0]!.onComplete({
+      depth: 12,
+      lines: [],
+      bestMoveUci: null,
+      bestMoveFrom: null,
+      bestMoveTo: null,
+      isFinal: true,
+    });
+    expect(saveAnalysis.mock.calls.length).toBe(saveCallsBefore);
+    expect(onRecordUpdated.mock.calls.length).toBe(updateCallsBefore);
+    expect(engine.requests).toHaveLength(2);
+    expect(engine.requests[1]!.positionCommand).toBe('position startpos moves e2e4 c7c5');
+
+    engine.requests[1]!.onComplete({
+      depth: 12,
+      lines: [
+        {
+          multipv: 1,
+          depth: 12,
+          score: { type: 'cp', value: 30 },
+          uciMoves: ['g1f3'],
+          sanMoves: ['2. Nf3'],
+          bestMoveUci: 'g1f3',
+          bestMoveFrom: 'g1',
+          bestMoveTo: 'f3',
+        },
+      ],
+      bestMoveUci: 'g1f3',
+      bestMoveFrom: 'g1',
+      bestMoveTo: 'f3',
+      isFinal: true,
+      timedOut: false,
+    });
+
+    expect(onLiveComplete).toHaveBeenCalledTimes(1);
+    expect(saveAnalysis.mock.calls.length).toBe(saveCallsBefore);
+    expect(onRecordUpdated.mock.calls.length).toBe(updateCallsBefore);
+
+    coord.dispose();
+  });
 });
+

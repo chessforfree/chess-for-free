@@ -635,6 +635,7 @@ export class GameAnalysisCoordinator {
               .map((line) => ({
                 uci: line.bestMoveUci!,
                 score: line.score,
+                pvUcis: line.uciMoves.slice(0, 6),
               })),
         timedOut,
         terminalOutcome: null,

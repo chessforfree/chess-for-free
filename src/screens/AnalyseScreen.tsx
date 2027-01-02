@@ -1,20 +1,35 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import {
   ArrowUpRight,
+  AudioLines,
+  Bot,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
+  CornerDownLeft,
+  Lightbulb,
   ListTree,
   Loader2,
   Pause,
   Play,
   Repeat,
   RotateCcw,
+  Undo2,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
-import type { PlayerGameAnalysisSummary } from '../chess/classification';
+import type { Color, PieceSymbol, Square } from 'chess.js';
+import {
+  SAVED_LABEL_DEPTH,
+  type CachedGameAnalysisRecord,
+  type MoveClassification,
+  type PlayerGameAnalysisSummary,
+  type StoredPositionEval,
+} from '../chess/classification';
+import { pickCommentaryLine } from '../chess/commentary';
+import { explainMove, isExplainableClassification } from '../chess/explain';
 import type { ChessGameSummary } from '../chess/games';
 import {
   getGameOpeningAtPly,
@@ -27,6 +42,21 @@ import {
   parseGameReplay,
 } from '../chess/replay';
 import { formatWhiteEvalLabel, type EngineAnalysis } from '../chess/uci';
+import {
+  applyWhatIfMove,
+  attachWhatIfDepth12Evals,
+  buildWhatIfUciPositionCommand,
+  canAnchorExtendBook,
+  createWhatIfBranch,
+  getActiveWhatIfPly,
+  getLegalMoveTargets,
+  getWhatIfLatestEval12,
+  needsPromotionChoice,
+  toStoredPositionEvalAtDepth12,
+  toTerminalStoredEval,
+  undoWhatIfStep,
+  type WhatIfBranch,
+} from '../chess/whatIf';
 import { AdvantageBar } from '../components/AdvantageBar';
 import { ChessBoard } from '../components/ChessBoard';
 import { MOVE_BADGE_META, MoveBadge } from '../components/MoveBadge';
@@ -35,6 +65,10 @@ import type {
   GameAnalysisCoordinator,
 } from '../services/analysisCoordinator';
 import { playChessSound, unlockAudioOnUserTap } from '../services/sound';
+import {
+  SpeechVoiceController,
+  type VoiceAvailability,
+} from '../services/voice';
 import {
   INITIAL_ENGINE_DISPLAY_STATE,
   engineDisplayReducer,
@@ -47,13 +81,16 @@ interface AnalyseScreenProps {
   readonly isLoadingPgn: boolean;
   readonly pgnError: string | null;
   readonly soundEnabled: boolean;
+  readonly voiceEnabled: boolean;
   readonly isActiveScreen: boolean;
   readonly coordinator: GameAnalysisCoordinator;
   readonly queueStatus: AnalysisCoordinatorStatus;
   readonly gameSummary: PlayerGameAnalysisSummary | null;
+  readonly cachedRecord: CachedGameAnalysisRecord | null;
   readonly initialPly: number | null;
   readonly initialPlyNonce: number;
   readonly onToggleSound: () => void;
+  readonly onToggleVoice: () => void;
   readonly onRetryLoadPgn: () => void;
   readonly onGoToGames: () => void;
 }
@@ -69,13 +106,16 @@ export function AnalyseScreen({
   isLoadingPgn,
   pgnError,
   soundEnabled,
+  voiceEnabled,
   isActiveScreen,
   coordinator,
   queueStatus,
   gameSummary,
+  cachedRecord,
   initialPly,
   initialPlyNonce,
   onToggleSound,
+  onToggleVoice,
   onRetryLoadPgn,
   onGoToGames,
 }: AnalyseScreenProps) {
@@ -90,6 +130,22 @@ export function AnalyseScreen({
   const [showTopLines, setShowTopLines] = useState(false);
   const [targetDepth, setTargetDepth] = useState<number>(DEFAULT_DEPTH);
 
+  // Phase 5: What-if, Engine reply toggle, Explain drawer, Commentary & Voice
+  const [whatIfBranch, setWhatIfBranch] = useState<WhatIfBranch | null>(null);
+  const whatIfBranchRef = useRef<WhatIfBranch | null>(null);
+  const whatIfEpochRef = useRef(0);
+  const [engineReplyEnabled, setEngineReplyEnabled] = useState(true);
+  const engineReplyEnabledRef = useRef(true);
+  engineReplyEnabledRef.current = engineReplyEnabled;
+
+  const [selectedSquare, setSelectedSquare] = useState<Square | null>(null);
+  const [pendingPromotion, setPendingPromotion] = useState<{
+    readonly from: Square;
+    readonly to: Square;
+    readonly color: Color;
+  } | null>(null);
+  const [explainOpen, setExplainOpen] = useState(false);
+
   const [engineState, dispatchEngine] = useReducer(
     engineDisplayReducer,
     INITIAL_ENGINE_DISPLAY_STATE,
@@ -98,11 +154,35 @@ export function AnalyseScreen({
     typeof document !== 'undefined' ? document.hidden : false,
   );
   const [openingsBook, setOpeningsBook] = useState<OpeningsBook | null>(null);
+  const [voiceAvailability, setVoiceAvailability] =
+    useState<VoiceAvailability>('pending');
 
   const analysisCacheRef = useRef<Map<string, EngineAnalysis>>(new Map());
+  const liveDepth12ByFenRef = useRef<Map<string, StoredPositionEval>>(new Map());
+  const commentaryHistoryRef = useRef<Map<MoveClassification, number>>(new Map());
+  const commentaryCacheRef = useRef<Map<string, string>>(new Map());
+  const lastSpokenKeyRef = useRef<string | null>(null);
+  const voiceControllerRef = useRef<SpeechVoiceController | null>(null);
   const moveListRef = useRef<HTMLDivElement | null>(null);
 
   const replay = useMemo(() => parseGameReplay(pgn ?? ''), [pgn]);
+
+  // Initialize free SpeechSynthesis voice controller and listen for late Android voiceschanged
+  useEffect(() => {
+    const controller = new SpeechVoiceController({
+      onAvailabilityChange: (next) => {
+        setVoiceAvailability(next);
+      },
+    });
+    voiceControllerRef.current = controller;
+    setVoiceAvailability(controller.getAvailability());
+    return () => {
+      controller.dispose();
+      if (voiceControllerRef.current === controller) {
+        voiceControllerRef.current = null;
+      }
+    };
+  }, []);
 
   // Lazy-load bundled openings dataset only when a standard game replay is needed
   useEffect(() => {
@@ -130,12 +210,14 @@ export function AnalyseScreen({
     };
   }, [game, isLoadingPgn, replay.initialFen, replay.totalPlies, openingsBook]);
 
-  // Track tab visibility and stop live engine immediately when tab is hidden
+  // Track tab visibility and stop live engine + speech immediately when tab is hidden
   useEffect(() => {
     const handleVisibilityChange = () => {
       const hidden = document.hidden;
       setIsTabHidden(hidden);
       if (hidden) {
+        whatIfEpochRef.current += 1;
+        voiceControllerRef.current?.cancel();
         coordinator.clearLivePosition(true);
         dispatchEngine({ type: 'SEARCH_STOPPED' });
       }
@@ -144,16 +226,28 @@ export function AnalyseScreen({
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
   }, [coordinator]);
 
-  // Stop live position search immediately when leaving Analyse screen
+  // Stop live position search & speech immediately when leaving Analyse screen
   useEffect(() => {
     if (!isActiveScreen) {
       setIsPlaying(false);
+      whatIfEpochRef.current += 1;
+      voiceControllerRef.current?.cancel();
       coordinator.clearLivePosition(true);
       dispatchEngine({ type: 'SEARCH_STOPPED' });
     }
   }, [isActiveScreen, coordinator]);
 
-  // Reset ply (or jump to initialPly when PGN is ready) and orient board when game changes
+  // Cancel speech cleanly when voice is muted or autoplay runs
+  useEffect(() => {
+    if (!voiceEnabled || isPlaying) {
+      voiceControllerRef.current?.cancel();
+      if (!voiceEnabled) {
+        lastSpokenKeyRef.current = null;
+      }
+    }
+  }, [voiceEnabled, isPlaying]);
+
+  // Reset ply, What-if branch, Explain, and engine cache when game changes
   useEffect(() => {
     const startPly = clampPly(initialPly ?? 0, replay.totalPlies);
     currentPlyRef.current = startPly;
@@ -161,14 +255,31 @@ export function AnalyseScreen({
     setIsPlaying(false);
     setAnimatePieces(false);
     setFlipped(game?.playerColor === 'black');
+    whatIfEpochRef.current += 1;
+    whatIfBranchRef.current = null;
+    setWhatIfBranch(null);
+    setSelectedSquare(null);
+    setPendingPromotion(null);
+    setExplainOpen(false);
+    lastSpokenKeyRef.current = null;
+    voiceControllerRef.current?.cancel();
     dispatchEngine({ type: 'CLEAR' });
     analysisCacheRef.current.clear();
+    liveDepth12ByFenRef.current.clear();
     coordinator.clearLivePosition(true);
   }, [game?.id, game?.playerColor, initialPly, initialPlyNonce, replay.totalPlies, coordinator]);
 
-  // Trigger Priority 1 live Stockfish analysis for the active viewed position
+  // Trigger Priority 1 live Stockfish analysis for the real game position (only when not in What-if mode)
   useEffect(() => {
-    if (!game || !pgn || isLoadingPgn || pgnError || !isActiveScreen || isTabHidden) {
+    if (
+      whatIfBranch !== null ||
+      !game ||
+      !pgn ||
+      isLoadingPgn ||
+      pgnError ||
+      !isActiveScreen ||
+      isTabHidden
+    ) {
       return;
     }
 
@@ -177,14 +288,12 @@ export function AnalyseScreen({
       return;
     }
 
-    // Do not call engine on checkmate, stalemate, or other terminal positions
     if (activePlyObj.isGameOver) {
       coordinator.clearLivePosition(true);
       dispatchEngine({ type: 'CLEAR' });
       return;
     }
 
-    // Don't start a search on autoplay and clear stale analysis so old score/arrow/lines never show
     if (isPlaying) {
       coordinator.clearLivePosition(true);
       dispatchEngine({ type: 'AUTOPLAY_ACTIVE' });
@@ -199,13 +308,12 @@ export function AnalyseScreen({
       return;
     }
 
-    // Clear prior live request and debounce starting the next Priority 1 live search
     coordinator.clearLivePosition(true);
     dispatchEngine({ type: 'SEARCH_START' });
 
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      if (cancelled) return;
+      if (cancelled || whatIfBranchRef.current !== null) return;
       const positionCommand = buildUciPositionCommand(replay, activePlyObj.ply);
 
       coordinator.requestLivePosition({
@@ -217,18 +325,26 @@ export function AnalyseScreen({
         movetimeMs: MAX_MOVETIME_MS,
         multipv: 3,
         onUpdate: (partial) => {
-          if (cancelled) return;
+          if (cancelled || whatIfBranchRef.current !== null) return;
+          const d12 = toStoredPositionEvalAtDepth12(activePlyObj.ply, partial, null);
+          if (d12 && !liveDepth12ByFenRef.current.has(activePlyObj.fen)) {
+            liveDepth12ByFenRef.current.set(activePlyObj.fen, d12);
+          }
           dispatchEngine({ type: 'SEARCH_UPDATE', analysis: partial });
         },
         onComplete: (finalResult) => {
-          if (cancelled) return;
+          if (cancelled || whatIfBranchRef.current !== null) return;
+          const d12 = toStoredPositionEvalAtDepth12(activePlyObj.ply, finalResult, null);
+          if (d12 && !liveDepth12ByFenRef.current.has(activePlyObj.fen)) {
+            liveDepth12ByFenRef.current.set(activePlyObj.fen, d12);
+          }
           if (finalResult.lines.length > 0) {
             analysisCacheRef.current.set(cacheKey, finalResult);
           }
           dispatchEngine({ type: 'SEARCH_COMPLETE', analysis: finalResult });
         },
         onError: (msg) => {
-          if (cancelled) return;
+          if (cancelled || whatIfBranchRef.current !== null) return;
           dispatchEngine({ type: 'SEARCH_ERROR', error: msg });
         },
       });
@@ -239,30 +355,284 @@ export function AnalyseScreen({
       window.clearTimeout(timer);
     };
   }, [
+    whatIfBranch,
     game,
     pgn,
     isLoadingPgn,
     pgnError,
-    isActiveScreen,
-    isTabHidden,
-    isPlaying,
     currentPly,
     targetDepth,
+    isPlaying,
+    isActiveScreen,
+    isTabHidden,
     replay,
     coordinator,
   ]);
 
+  // Run Priority 1 evaluation & optional auto-reply for What-if positions
+  const runWhatIfLiveEvaluation = useCallback(
+    (params: {
+      readonly branch: WhatIfBranch;
+      readonly moveIndex: number;
+      readonly beforeFen: string;
+      readonly beforePositionCommand: string;
+      readonly evalBefore12: StoredPositionEval | null;
+      readonly triggerEngineReply: boolean;
+      readonly epoch: number;
+    }) => {
+      if (!game) return;
+      const {
+        branch,
+        moveIndex,
+        beforeFen,
+        beforePositionCommand,
+        triggerEngineReply,
+        epoch,
+      } = params;
+
+      const step = branch.moves[moveIndex];
+      if (!step) return;
+      const targetPly = step.ply;
+
+      const runAfterStep = (resolvedBefore12: StoredPositionEval | null) => {
+        if (epoch !== whatIfEpochRef.current) return;
+
+        if (resolvedBefore12) {
+          liveDepth12ByFenRef.current.set(beforeFen, resolvedBefore12);
+          const withBefore = attachWhatIfDepth12Evals(
+            whatIfBranchRef.current ?? branch,
+            moveIndex,
+            { evalBefore12: resolvedBefore12 },
+          );
+          whatIfBranchRef.current = withBefore;
+          setWhatIfBranch(withBefore);
+        }
+
+        if (targetPly.isGameOver && targetPly.terminalOutcome) {
+          const termAfter = toTerminalStoredEval(targetPly.ply, targetPly.terminalOutcome);
+          const locked = attachWhatIfDepth12Evals(
+            whatIfBranchRef.current ?? branch,
+            moveIndex,
+            { evalBefore12: resolvedBefore12, evalAfter12: termAfter },
+          );
+          whatIfBranchRef.current = locked;
+          setWhatIfBranch(locked);
+          coordinator.clearLivePosition(true);
+          dispatchEngine({ type: 'CLEAR' });
+          return;
+        }
+
+        dispatchEngine({ type: 'SEARCH_START' });
+        const afterCommand = buildWhatIfUciPositionCommand(replay, branch);
+        const searchDepth = Math.max(SAVED_LABEL_DEPTH, targetDepth);
+        let d12Captured: StoredPositionEval | null =
+          liveDepth12ByFenRef.current.get(targetPly.fen) ?? null;
+        let repliedOnce = false;
+
+        const handleSnapshot = (snapshot: EngineAnalysis, isFinal: boolean) => {
+          if (epoch !== whatIfEpochRef.current) return;
+          dispatchEngine({
+            type: isFinal ? 'SEARCH_COMPLETE' : 'SEARCH_UPDATE',
+            analysis: snapshot,
+          });
+
+          if (!d12Captured) {
+            const candidate = toStoredPositionEvalAtDepth12(
+              targetPly.ply,
+              snapshot,
+              null,
+            );
+            if (candidate) {
+              d12Captured = candidate;
+              liveDepth12ByFenRef.current.set(targetPly.fen, candidate);
+            }
+          }
+
+          if (d12Captured) {
+            const curBranch = whatIfBranchRef.current;
+            if (!curBranch || epoch !== whatIfEpochRef.current) return;
+            const updated = attachWhatIfDepth12Evals(curBranch, moveIndex, {
+              evalBefore12: resolvedBefore12,
+              evalAfter12: d12Captured,
+            });
+            whatIfBranchRef.current = updated;
+            setWhatIfBranch(updated);
+
+            if (
+              triggerEngineReply &&
+              engineReplyEnabledRef.current &&
+              !repliedOnce &&
+              d12Captured.bestMoveUci &&
+              d12Captured.bestMoveUci.length >= 4
+            ) {
+              repliedOnce = true;
+              const bestUci = d12Captured.bestMoveUci;
+              const repFrom = bestUci.slice(0, 2) as Square;
+              const repTo = bestUci.slice(2, 4) as Square;
+              const repPromo =
+                bestUci.length >= 5 ? (bestUci[4] as PieceSymbol) : undefined;
+
+              const replyBranch = applyWhatIfMove({
+                branch: updated,
+                from: repFrom,
+                to: repTo,
+                promotion: repPromo,
+                isEngineReply: true,
+                openingsBook,
+                replayIsStandardStart: replay.initialFen === null,
+                evalBefore12: d12Captured,
+              });
+
+              if (replyBranch) {
+                whatIfEpochRef.current += 1;
+                const replyEpoch = whatIfEpochRef.current;
+                whatIfBranchRef.current = replyBranch;
+                setAnimatePieces(true);
+                setWhatIfBranch(replyBranch);
+                const replyPlyObj = getActiveWhatIfPly(replyBranch);
+                playChessSound(replyPlyObj.soundEffect, soundEnabled);
+
+                runWhatIfLiveEvaluation({
+                  branch: replyBranch,
+                  moveIndex: replyBranch.moves.length - 1,
+                  beforeFen: targetPly.fen,
+                  beforePositionCommand: afterCommand,
+                  evalBefore12: d12Captured,
+                  triggerEngineReply: false,
+                  epoch: replyEpoch,
+                });
+              }
+            }
+          }
+        };
+
+        coordinator.requestLivePosition({
+          gameUrl: game.url,
+          positionCommand: afterCommand,
+          fen: targetPly.fen,
+          turn: targetPly.turn,
+          depth: searchDepth,
+          movetimeMs: MAX_MOVETIME_MS,
+          multipv: 3,
+          onUpdate: (partial) => handleSnapshot(partial, false),
+          onComplete: (finalResult) => handleSnapshot(finalResult, true),
+          onError: (msg) => {
+            if (epoch !== whatIfEpochRef.current) return;
+            dispatchEngine({ type: 'SEARCH_ERROR', error: msg });
+          },
+        });
+      };
+
+      if (params.evalBefore12) {
+        runAfterStep(params.evalBefore12);
+        return;
+      }
+
+      // Measure baseline position at exact depth 12 first so What-if badges compare same depth
+      dispatchEngine({ type: 'SEARCH_START' });
+      const chessBefore = new ChessSafeCheck(beforeFen);
+      coordinator.requestLivePosition({
+        gameUrl: game.url,
+        positionCommand: beforePositionCommand,
+        fen: beforeFen,
+        turn: chessBefore.turn,
+        depth: SAVED_LABEL_DEPTH,
+        movetimeMs: MAX_MOVETIME_MS,
+        multipv: 3,
+        onUpdate: () => undefined,
+        onComplete: (baselineResult) => {
+          if (epoch !== whatIfEpochRef.current) return;
+          const base12 = toStoredPositionEvalAtDepth12(
+            targetPly.ply - 1,
+            baselineResult,
+            null,
+          );
+          runAfterStep(base12);
+        },
+        onError: (msg) => {
+          if (epoch !== whatIfEpochRef.current) return;
+          dispatchEngine({ type: 'SEARCH_ERROR', error: msg });
+        },
+      });
+    },
+    [coordinator, game, openingsBook, replay, soundEnabled, targetDepth],
+  );
+
+  // Refresh live Advantage Bar & Top 3 after Undo inside What-if without triggering auto-reply
+  const refreshWhatIfDisplayAfterUndo = useCallback(
+    (branch: WhatIfBranch, epoch: number) => {
+      if (!game) return;
+      const plyObj = getActiveWhatIfPly(branch);
+      if (plyObj.isGameOver) {
+        coordinator.clearLivePosition(true);
+        dispatchEngine({ type: 'CLEAR' });
+        return;
+      }
+      dispatchEngine({ type: 'SEARCH_START' });
+      coordinator.requestLivePosition({
+        gameUrl: game.url,
+        positionCommand: buildWhatIfUciPositionCommand(replay, branch),
+        fen: plyObj.fen,
+        turn: plyObj.turn,
+        depth: Math.max(SAVED_LABEL_DEPTH, targetDepth),
+        movetimeMs: MAX_MOVETIME_MS,
+        multipv: 3,
+        onUpdate: (partial) => {
+          if (epoch !== whatIfEpochRef.current) return;
+          dispatchEngine({ type: 'SEARCH_UPDATE', analysis: partial });
+        },
+        onComplete: (finalResult) => {
+          if (epoch !== whatIfEpochRef.current) return;
+          dispatchEngine({ type: 'SEARCH_COMPLETE', analysis: finalResult });
+        },
+        onError: (msg) => {
+          if (epoch !== whatIfEpochRef.current) return;
+          dispatchEngine({ type: 'SEARCH_ERROR', error: msg });
+        },
+      });
+    },
+    [coordinator, game, replay, targetDepth],
+  );
+
+  const exitWhatIfToRealPly = useCallback(
+    (targetRealPly: number, animate: boolean) => {
+      whatIfEpochRef.current += 1;
+      voiceControllerRef.current?.cancel();
+      coordinator.clearLivePosition(true);
+      whatIfBranchRef.current = null;
+      setWhatIfBranch(null);
+      setSelectedSquare(null);
+      setPendingPromotion(null);
+      setExplainOpen(false);
+      const next = clampPly(targetRealPly, replay.totalPlies);
+      currentPlyRef.current = next;
+      setAnimatePieces(animate);
+      setCurrentPly(next);
+      dispatchEngine({ type: 'CLEAR' });
+    },
+    [coordinator, replay.totalPlies],
+  );
+
   const stepToPly = useCallback(
-    (targetPly: number, opts: { readonly fromAutoPlay?: boolean } = {}) => {
-      if (!opts.fromAutoPlay) {
+    (targetPly: number, options?: { readonly fromAutoPlay?: boolean }) => {
+      if (!options?.fromAutoPlay) {
         unlockAudioOnUserTap();
         setIsPlaying(false);
+      }
+
+      if (whatIfBranchRef.current !== null) {
+        const clamped = clampPly(targetPly, replay.totalPlies);
+        exitWhatIfToRealPly(clamped, false);
+        return;
       }
 
       const prev = currentPlyRef.current;
       const next = clampPly(targetPly, replay.totalPlies);
       const delta = next - prev;
       currentPlyRef.current = next;
+      setSelectedSquare(null);
+      setPendingPromotion(null);
+      setExplainOpen(false);
 
       setAnimatePieces(Math.abs(delta) === 1);
       setCurrentPly(next);
@@ -274,12 +644,158 @@ export function AnalyseScreen({
         }
       }
     },
-    [replay.plies, replay.totalPlies, soundEnabled],
+    [exitWhatIfToRealPly, replay.plies, replay.totalPlies, soundEnabled],
+  );
+
+  const handleBackToGame = useCallback(() => {
+    unlockAudioOnUserTap();
+    setIsPlaying(false);
+    const branch = whatIfBranchRef.current;
+    if (!branch) return;
+    exitWhatIfToRealPly(branch.anchorPly, false);
+  }, [exitWhatIfToRealPly]);
+
+  const handleUndoWhatIf = useCallback(() => {
+    unlockAudioOnUserTap();
+    setIsPlaying(false);
+    const branch = whatIfBranchRef.current;
+    if (!branch) return;
+
+    whatIfEpochRef.current += 1;
+    const myEpoch = whatIfEpochRef.current;
+    voiceControllerRef.current?.cancel();
+    setSelectedSquare(null);
+    setPendingPromotion(null);
+    setExplainOpen(false);
+
+    const nextBranch = undoWhatIfStep(branch, engineReplyEnabled);
+    if (!nextBranch) {
+      exitWhatIfToRealPly(branch.anchorPly, false);
+      return;
+    }
+
+    whatIfBranchRef.current = nextBranch;
+    setAnimatePieces(false);
+    setWhatIfBranch(nextBranch);
+    refreshWhatIfDisplayAfterUndo(nextBranch, myEpoch);
+  }, [engineReplyEnabled, exitWhatIfToRealPly, refreshWhatIfDisplayAfterUndo]);
+
+  const commitWhatIfMove = useCallback(
+    (from: Square, to: Square, promotion?: PieceSymbol) => {
+      if (!game || isLoadingPgn || pgnError || replay.totalPlies === 0 && !replay.plies[0]) {
+        return;
+      }
+      unlockAudioOnUserTap();
+      setIsPlaying(false);
+      setSelectedSquare(null);
+      setPendingPromotion(null);
+      setExplainOpen(false);
+
+      let activeBranch = whatIfBranchRef.current;
+      let beforePositionCommand: string;
+      let beforePlyObj = replay.plies[clampPly(currentPlyRef.current, replay.totalPlies)]!;
+
+      if (!activeBranch) {
+        const anchorPly = beforePlyObj.ply;
+        const anchorEval12 =
+          cachedRecord?.positions[anchorPly] ??
+          liveDepth12ByFenRef.current.get(beforePlyObj.fen) ??
+          (beforePlyObj.isGameOver && beforePlyObj.terminalOutcome
+            ? toTerminalStoredEval(anchorPly, beforePlyObj.terminalOutcome)
+            : null);
+
+        const priorClasses = gameSummary?.plies.reduce<
+          Array<MoveClassification | null | undefined>
+        >((acc, p) => {
+          acc[p.ply] = p.classification;
+          return acc;
+        }, []);
+
+        const anchorBookOk = canAnchorExtendBook(
+          replay.initialFen === null,
+          anchorPly,
+          openingsBook,
+          replay,
+          priorClasses,
+        );
+        activeBranch = createWhatIfBranch(beforePlyObj, anchorBookOk, anchorEval12);
+        beforePositionCommand = buildUciPositionCommand(replay, anchorPly);
+      } else {
+        beforePlyObj = getActiveWhatIfPly(activeBranch);
+        beforePositionCommand = buildWhatIfUciPositionCommand(replay, activeBranch);
+      }
+
+      if (beforePlyObj.isGameOver) {
+        return;
+      }
+
+      const evalBefore12 = getWhatIfLatestEval12(activeBranch);
+      const nextBranch = applyWhatIfMove({
+        branch: activeBranch,
+        from,
+        to,
+        promotion,
+        isEngineReply: false,
+        openingsBook,
+        replayIsStandardStart: replay.initialFen === null,
+        evalBefore12,
+      });
+      if (!nextBranch) {
+        return;
+      }
+
+      whatIfEpochRef.current += 1;
+      const myEpoch = whatIfEpochRef.current;
+      whatIfBranchRef.current = nextBranch;
+      setAnimatePieces(true);
+      setWhatIfBranch(nextBranch);
+
+      const movedPlyObj = getActiveWhatIfPly(nextBranch);
+      playChessSound(movedPlyObj.soundEffect, soundEnabled);
+
+      runWhatIfLiveEvaluation({
+        branch: nextBranch,
+        moveIndex: nextBranch.moves.length - 1,
+        beforeFen: beforePlyObj.fen,
+        beforePositionCommand,
+        evalBefore12,
+        triggerEngineReply: engineReplyEnabledRef.current,
+        epoch: myEpoch,
+      });
+    },
+    [
+      cachedRecord?.positions,
+      game,
+      gameSummary?.plies,
+      isLoadingPgn,
+      openingsBook,
+      pgnError,
+      replay,
+      runWhatIfLiveEvaluation,
+      soundEnabled,
+    ],
+  );
+
+  const attemptBoardMove = useCallback(
+    (from: Square, to: Square) => {
+      const activeObj = whatIfBranchRef.current
+        ? getActiveWhatIfPly(whatIfBranchRef.current)
+        : replay.plies[clampPly(currentPlyRef.current, replay.totalPlies)];
+      if (!activeObj || activeObj.isGameOver) return;
+
+      if (needsPromotionChoice(activeObj.fen, from, to)) {
+        setPendingPromotion({ from, to, color: activeObj.turn });
+        setSelectedSquare(null);
+        return;
+      }
+      commitWhatIfMove(from, to);
+    },
+    [commitWhatIfMove, replay.plies, replay.totalPlies],
   );
 
   // Auto-play timer
   useEffect(() => {
-    if (!isPlaying) {
+    if (!isPlaying || whatIfBranch !== null) {
       return;
     }
     if (currentPly >= replay.totalPlies) {
@@ -291,7 +807,7 @@ export function AnalyseScreen({
     }, 750);
 
     return () => window.clearTimeout(timer);
-  }, [isPlaying, currentPly, replay.totalPlies, stepToPly]);
+  }, [isPlaying, whatIfBranch, currentPly, replay.totalPlies, stepToPly]);
 
   // Keyboard navigation
   useEffect(() => {
@@ -303,12 +819,28 @@ export function AnalyseScreen({
       if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT')) {
         return;
       }
+      if (e.key === 'Escape' && pendingPromotion) {
+        e.preventDefault();
+        setPendingPromotion(null);
+        return;
+      }
+      if (e.key === 'Escape' && explainOpen) {
+        e.preventDefault();
+        setExplainOpen(false);
+        return;
+      }
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        stepToPly(currentPlyRef.current - 1);
+        if (whatIfBranchRef.current) {
+          handleUndoWhatIf();
+        } else {
+          stepToPly(currentPlyRef.current - 1);
+        }
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        stepToPly(currentPlyRef.current + 1);
+        if (!whatIfBranchRef.current) {
+          stepToPly(currentPlyRef.current + 1);
+        }
       } else if (e.key === 'Home') {
         e.preventDefault();
         stepToPly(0);
@@ -317,6 +849,7 @@ export function AnalyseScreen({
         stepToPly(replay.totalPlies);
       } else if (e.key === ' ') {
         e.preventDefault();
+        if (whatIfBranchRef.current) return;
         unlockAudioOnUserTap();
         if (currentPlyRef.current >= replay.totalPlies) {
           currentPlyRef.current = 0;
@@ -328,7 +861,176 @@ export function AnalyseScreen({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [game, isLoadingPgn, replay.totalPlies, isActiveScreen, stepToPly]);
+  }, [
+    game,
+    isLoadingPgn,
+    replay.totalPlies,
+    isActiveScreen,
+    pendingPromotion,
+    explainOpen,
+    handleUndoWhatIf,
+    stepToPly,
+  ]);
+
+  const realPly =
+    replay.plies[clampPly(currentPly, replay.totalPlies)] ?? replay.plies[0]!;
+  const isWhatIf = whatIfBranch !== null && whatIfBranch.moves.length > 0;
+  const activeWhatIfMove = isWhatIf
+    ? whatIfBranch!.moves[whatIfBranch!.moves.length - 1]!
+    : null;
+  const activePly = activeWhatIfMove ? activeWhatIfMove.ply : realPly;
+
+  const classifiedRealPly =
+    !isWhatIf && activePly.ply > 0 && gameSummary
+      ? gameSummary.plies.find((p) => p.ply === activePly.ply) ?? null
+      : null;
+
+  const moveBadge: MoveClassification | null = isWhatIf
+    ? activeWhatIfMove!.classification
+    : classifiedRealPly?.classification ?? null;
+
+  const openingInfo = useMemo(() => {
+    if (!game || !openingsBook || replay.totalPlies === 0 || isWhatIf) {
+      return null;
+    }
+    return getGameOpeningAtPly(replay, activePly.ply, openingsBook);
+  }, [game, openingsBook, replay, activePly.ply, isWhatIf]);
+
+  const legalTargets = useMemo(() => {
+    if (!game || !selectedSquare || isLoadingPgn || Boolean(pgnError) || activePly.isGameOver) {
+      return undefined;
+    }
+    return getLegalMoveTargets(activePly.fen, selectedSquare);
+  }, [game, selectedSquare, isLoadingPgn, pgnError, activePly.fen, activePly.isGameOver]);
+
+  // Build funny non-repeating commentary line cached per move visit + classification
+  const commentaryKey = useMemo(() => {
+    if (!moveBadge || !game) return null;
+    if (isWhatIf && whatIfBranch) {
+      return `${game.id}:wi:${whatIfBranch.anchorPly}:${whatIfBranch.moves.length}:${activePly.uci ?? ''}:${moveBadge}`;
+    }
+    return `${game.id}:real:${activePly.ply}:${moveBadge}`;
+  }, [moveBadge, game, isWhatIf, whatIfBranch, activePly.uci, activePly.ply]);
+
+  const commentaryQuip = useMemo(() => {
+    if (!moveBadge || !commentaryKey) return null;
+    const cached = commentaryCacheRef.current.get(commentaryKey);
+    if (cached) return cached;
+    const picked = pickCommentaryLine(moveBadge, commentaryHistoryRef.current);
+    commentaryCacheRef.current.set(commentaryKey, picked);
+    return picked;
+  }, [moveBadge, commentaryKey]);
+
+  const commentaryMainText = useMemo(() => {
+    if (activePly.terminalReason) {
+      return activePly.san
+        ? `${activePly.terminalReason} (${activePly.san})${commentaryQuip ? ` — ${commentaryQuip}` : ''}`
+        : activePly.terminalReason;
+    }
+    if (!activePly.san) {
+      return 'Start position — tap or drag a piece to try a What-if move.';
+    }
+    const movePrefix = `${Math.ceil(activePly.ply / 2)}${activePly.ply % 2 === 1 ? '.' : '...'} ${activePly.san}`;
+    if (commentaryQuip) {
+      return `${movePrefix} — ${commentaryQuip}`;
+    }
+    return movePrefix;
+  }, [activePly.terminalReason, activePly.san, activePly.ply, commentaryQuip]);
+
+  // Speak only the latest move when Voice is enabled
+  useEffect(() => {
+    if (
+      !game ||
+      !voiceEnabled ||
+      !isActiveScreen ||
+      isTabHidden ||
+      isPlaying ||
+      isLoadingPgn ||
+      !activePly.san
+    ) {
+      return;
+    }
+    if (!moveBadge && !activePly.terminalReason) {
+      return;
+    }
+    const speakKey = `${commentaryKey ?? activePly.fen}:${commentaryMainText}`;
+    if (lastSpokenKeyRef.current === speakKey) {
+      return;
+    }
+    lastSpokenKeyRef.current = speakKey;
+    const badgeWord = moveBadge ? `${MOVE_BADGE_META[moveBadge].label}. ` : '';
+    const speechText = commentaryQuip
+      ? `${badgeWord}${commentaryQuip}`
+      : commentaryMainText;
+    voiceControllerRef.current?.speak(speechText);
+  }, [
+    game,
+    voiceEnabled,
+    isActiveScreen,
+    isTabHidden,
+    isPlaying,
+    isLoadingPgn,
+    activePly.san,
+    activePly.terminalReason,
+    activePly.fen,
+    moveBadge,
+    commentaryKey,
+    commentaryQuip,
+    commentaryMainText,
+  ]);
+
+  const canExplain = isExplainableClassification(moveBadge);
+  const activeExplanation = useMemo(() => {
+    if (!game || !explainOpen || !canExplain || !moveBadge) {
+      return null;
+    }
+    if (isWhatIf && whatIfBranch && activeWhatIfMove) {
+      const idx = whatIfBranch.moves.length - 1;
+      const beforeFen =
+        idx === 0
+          ? whatIfBranch.anchorReplayPly.fen
+          : whatIfBranch.moves[idx - 1]!.ply.fen;
+      return explainMove({
+        classification: moveBadge,
+        beforeFen,
+        afterFen: activeWhatIfMove.ply.fen,
+        playedUci: activeWhatIfMove.ply.uci ?? '',
+        playedSan: activeWhatIfMove.ply.san ?? '',
+        mover: activeWhatIfMove.ply.color ?? 'w',
+        isRealSacrifice: activeWhatIfMove.isRealSacrifice,
+        beforePosition: activeWhatIfMove.evalBefore12 ?? undefined,
+        afterPosition: activeWhatIfMove.evalAfter12 ?? undefined,
+      });
+    }
+
+    // Requirement #3: Real game moves ALWAYS use saved depth-12 evaluations so Explain agrees with badge
+    const plyNum = activePly.ply;
+    const prevRealPly = replay.plies[plyNum - 1];
+    if (!prevRealPly) return null;
+
+    return explainMove({
+      classification: moveBadge,
+      beforeFen: prevRealPly.fen,
+      afterFen: activePly.fen,
+      playedUci: activePly.uci ?? '',
+      playedSan: activePly.san ?? '',
+      mover: activePly.color ?? 'w',
+      isRealSacrifice: cachedRecord?.pliesMeta[plyNum]?.isRealSacrifice,
+      beforePosition: cachedRecord?.positions[plyNum - 1],
+      afterPosition: cachedRecord?.positions[plyNum],
+    });
+  }, [
+    game,
+    explainOpen,
+    canExplain,
+    moveBadge,
+    isWhatIf,
+    whatIfBranch,
+    activeWhatIfMove,
+    activePly,
+    replay.plies,
+    cachedRecord,
+  ]);
 
   if (!game) {
     return (
@@ -342,22 +1044,25 @@ export function AnalyseScreen({
     );
   }
 
-  const activePly =
-    replay.plies[clampPly(currentPly, replay.totalPlies)] ?? replay.plies[0]!;
-
-  const classifiedPly =
-    activePly.ply > 0 && gameSummary
-      ? gameSummary.plies.find((p) => p.ply === activePly.ply) ?? null
-      : null;
-  const moveBadge = classifiedPly?.classification ?? null;
-
-  const openingInfo = useMemo(
-    () =>
-      openingsBook && replay.totalPlies > 0
-        ? getGameOpeningAtPly(replay, activePly.ply, openingsBook)
-        : null,
-    [openingsBook, replay, activePly.ply],
-  );
+  const handleSquareTap = (square: Square) => {
+    if (isLoadingPgn || Boolean(pgnError) || activePly.isGameOver) {
+      return;
+    }
+    if (selectedSquare && legalTargets?.has(square)) {
+      attemptBoardMove(selectedSquare, square);
+      return;
+    }
+    if (selectedSquare === square) {
+      setSelectedSquare(null);
+      return;
+    }
+    const pieceOnSq = activePly.pieces.find((p) => p.square === square);
+    if (pieceOnSq && pieceOnSq.color === activePly.turn) {
+      setSelectedSquare(square);
+    } else {
+      setSelectedSquare(null);
+    }
+  };
 
   const visibleAnalysis = resolveVisibleAnalysis({
     analysis: engineState.analysis,
@@ -434,13 +1139,8 @@ export function AnalyseScreen({
         color: 'White',
       };
 
-  const badgeLabel = moveBadge ? `${MOVE_BADGE_META[moveBadge].label} · ` : '';
-  const commentaryStatus = activePly.terminalReason
-    ? `${activePly.terminalReason}${activePly.san ? ` · ${activePly.san}` : ''}`
-    : activePly.san
-      ? `${badgeLabel}${Math.ceil(activePly.ply / 2)}${activePly.ply % 2 === 1 ? '.' : '...'} ${activePly.san}`
-      : 'Start position';
   const showGameClassifyProgress =
+    !isWhatIf &&
     queueStatus.mode === 'opened_game' &&
     queueStatus.activeGameUrl === game.url &&
     queueStatus.currentTotalPositions > 0;
@@ -448,7 +1148,7 @@ export function AnalyseScreen({
   return (
     <section className="analyse-screen">
       <div className="analyse-primary">
-        {/* 1. Single-row icon toolbar (>= 44px targets) */}
+        {/* 1. Single-row icon toolbar (6 icons >= 44px + ply counter) */}
         <div className="card analyse-toolbar" role="toolbar" aria-label="Board tools">
           <div className="analyse-toolbar-icons">
             <button
@@ -461,7 +1161,7 @@ export function AnalyseScreen({
               aria-label="Flip board"
               title="Flip board"
             >
-              <Repeat size={18} />
+              <Repeat size={17} />
             </button>
 
             <button
@@ -475,7 +1175,27 @@ export function AnalyseScreen({
               aria-label={soundEnabled ? 'Mute sound' : 'Unmute sound'}
               title={soundEnabled ? 'Sound on' : 'Sound muted'}
             >
-              {soundEnabled ? <Volume2 size={18} /> : <VolumeX size={18} />}
+              {soundEnabled ? <Volume2 size={17} /> : <VolumeX size={17} />}
+            </button>
+
+            <button
+              type="button"
+              className={`btn btn-secondary icon-btn-44${voiceEnabled ? ' active-toggle' : ''}`}
+              onClick={() => {
+                unlockAudioOnUserTap();
+                onToggleVoice();
+              }}
+              aria-pressed={voiceEnabled}
+              aria-label={voiceEnabled ? 'Mute voice' : 'Unmute voice'}
+              title={
+                voiceAvailability === 'unavailable'
+                  ? 'Voice unavailable on this browser'
+                  : voiceEnabled
+                    ? 'Voice on'
+                    : 'Voice muted'
+              }
+            >
+              <AudioLines size={17} />
             </button>
 
             <button
@@ -489,7 +1209,7 @@ export function AnalyseScreen({
               aria-label="Toggle best move arrow"
               title="Show best move arrow"
             >
-              <ArrowUpRight size={18} />
+              <ArrowUpRight size={17} />
             </button>
 
             <button
@@ -503,7 +1223,7 @@ export function AnalyseScreen({
               aria-label="Toggle top 3 lines"
               title="Show top 3 engine lines"
             >
-              <ListTree size={18} />
+              <ListTree size={17} />
             </button>
 
             <button
@@ -518,34 +1238,81 @@ export function AnalyseScreen({
           </div>
 
           <span className="analyse-ply-counter">
-            {activePly.ply}/{replay.totalPlies}
+            {isWhatIf
+              ? `+${whatIfBranch!.moves.length}`
+              : `${activePly.ply}/${replay.totalPlies}`}
           </span>
         </div>
 
-        {/* 2. Reserved Commentary Row (Phase 5 commentary & Explain slot) */}
-        <div className="card commentary-slot" aria-label="Move summary">
-          <span className="commentary-badge-pill">
+        {/* 2. Commentary Bubble with opening name and Explain button */}
+        <div className="card commentary-slot" aria-label="Move commentary">
+          <div className="commentary-badge-pill">
             {moveBadge && <MoveBadge classification={moveBadge} size="inline" />}
-            <span className="commentary-slot-text">{commentaryStatus}</span>
-          </span>
-          {(openingInfo || showGameClassifyProgress) && (
-            <div className="commentary-right">
-              {openingInfo && (
-                <span
-                  className="opening-name-pill"
-                  title={`${openingInfo.eco}: ${openingInfo.name}`}
-                >
-                  {openingInfo.eco} {openingInfo.name}
-                </span>
-              )}
-              {showGameClassifyProgress && (
-                <span className="analyse-ply-counter">
-                  D12 {queueStatus.currentDonePositions}/{queueStatus.currentTotalPositions}
-                </span>
-              )}
-            </div>
-          )}
+            <span className="commentary-slot-text" title={commentaryMainText}>
+              {commentaryMainText}
+            </span>
+          </div>
+
+          <div className="commentary-right">
+            {isWhatIf && <span className="whatif-pill">What-if</span>}
+            {!isWhatIf && openingInfo && (
+              <span
+                className="opening-name-pill"
+                title={`${openingInfo.eco}: ${openingInfo.name}`}
+              >
+                {openingInfo.eco} {openingInfo.name}
+              </span>
+            )}
+            {showGameClassifyProgress && (
+              <span className="analyse-ply-counter">
+                D12 {queueStatus.currentDonePositions}/{queueStatus.currentTotalPositions}
+              </span>
+            )}
+            {canExplain && (
+              <button
+                type="button"
+                className={`btn btn-secondary explain-btn${explainOpen ? ' active-toggle' : ''}`}
+                onClick={() => setExplainOpen((prev) => !prev)}
+                aria-expanded={explainOpen}
+              >
+                <Lightbulb size={13} />
+                <span>Explain</span>
+              </button>
+            )}
+          </div>
         </div>
+
+        {voiceEnabled && voiceAvailability === 'unavailable' && (
+          <div className="banner banner-info compact-banner" role="status">
+            <span>Voice not available on this device — showing text commentary only.</span>
+          </div>
+        )}
+
+        {explainOpen && activeExplanation && (
+          <div className="card explain-drawer" role="region" aria-label="Move explanation">
+            <div className="explain-header">
+              <strong>{activeExplanation.headline}</strong>
+              <button
+                type="button"
+                className="btn btn-secondary explain-close-btn"
+                aria-label="Close explanation"
+                onClick={() => setExplainOpen(false)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <ul className="explain-list">
+              {activeExplanation.details.map((item, idx) => (
+                <li key={idx}>{item}</li>
+              ))}
+            </ul>
+            {activeExplanation.evalChange && (
+              <p className="explain-eval-meta">
+                Eval (D12): {activeExplanation.evalChange}
+              </p>
+            )}
+          </div>
+        )}
 
         {isLoadingPgn && (
           <div className="banner banner-info compact-banner" role="status">
@@ -591,12 +1358,25 @@ export function AnalyseScreen({
           engineError={engineState.engineError}
         />
 
-        {/* 4. Board Stage (flexes to fill leftover vertical space) */}
+        {/* 4. Board Stage (flexes to fill leftover space; >= 300px wide on 360x670) */}
         <div className="board-panel">
           <div className="board-player-bar">
             <span className={`color-pip ${topPlayer.color.toLowerCase()}`} />
             <strong className="board-player-name">{topPlayer.name}</strong>
             <span className="game-rating">({topPlayer.rating})</span>
+            <button
+              type="button"
+              className={`engine-reply-toggle${engineReplyEnabled ? ' active' : ''}`}
+              aria-pressed={engineReplyEnabled}
+              onClick={() => {
+                unlockAudioOnUserTap();
+                setEngineReplyEnabled((prev) => !prev);
+              }}
+              title="Toggle automatic engine reply in What-if mode"
+            >
+              <Bot size={12} />
+              <span>Engine reply: {engineReplyEnabled ? 'On' : 'Off'}</span>
+            </button>
           </div>
 
           <div className="board-stage">
@@ -606,6 +1386,17 @@ export function AnalyseScreen({
               animatePieces={animatePieces}
               bestMoveArrow={bestMoveArrow}
               moveBadge={moveBadge}
+              interactive={!isLoadingPgn && !pgnError && !activePly.isGameOver}
+              selectedSquare={selectedSquare}
+              legalTargets={legalTargets}
+              pendingPromotion={pendingPromotion}
+              onSquareTap={handleSquareTap}
+              onPieceDrop={attemptBoardMove}
+              onSelectPromotion={(piece) => {
+                if (!pendingPromotion) return;
+                commitWhatIfMove(pendingPromotion.from, pendingPromotion.to, piece);
+              }}
+              onCancelPromotion={() => setPendingPromotion(null)}
             />
           </div>
 
@@ -613,37 +1404,45 @@ export function AnalyseScreen({
             <span className={`color-pip ${bottomPlayer.color.toLowerCase()}`} />
             <strong className="board-player-name">{bottomPlayer.name}</strong>
             <span className="game-rating">({bottomPlayer.rating})</span>
-            <span className="board-result-pill">{game.resultDetail}</span>
+            <span className="board-result-pill">
+              {isWhatIf ? 'What-if branch' : game.resultDetail}
+            </span>
           </div>
         </div>
 
-        {/* 5. Navigation Controls */}
+        {/* 5. Navigation Controls (First, Prev, Play/Pause, Next, Last, Undo, Back to game) */}
         <div className="card replay-nav" role="group" aria-label="Move navigation">
           <button
             type="button"
             className="btn btn-secondary replay-btn"
             aria-label="First move"
-            disabled={currentPly === 0 || isLoadingPgn}
+            disabled={(!isWhatIf && currentPly === 0) || isLoadingPgn}
             onClick={() => stepToPly(0)}
           >
-            <ChevronsLeft size={20} />
+            <ChevronsLeft size={18} />
           </button>
 
           <button
             type="button"
             className="btn btn-secondary replay-btn"
             aria-label="Previous move"
-            disabled={currentPly === 0 || isLoadingPgn}
-            onClick={() => stepToPly(currentPly - 1)}
+            disabled={(!isWhatIf && currentPly === 0) || isLoadingPgn}
+            onClick={() => {
+              if (isWhatIf && whatIfBranch) {
+                stepToPly(whatIfBranch.anchorPly - 1);
+              } else {
+                stepToPly(currentPly - 1);
+              }
+            }}
           >
-            <ChevronLeft size={20} />
+            <ChevronLeft size={18} />
           </button>
 
           <button
             type="button"
             className="btn btn-primary replay-btn"
             aria-label={isPlaying ? 'Pause replay' : 'Play replay'}
-            disabled={replay.totalPlies === 0 || isLoadingPgn}
+            disabled={replay.totalPlies === 0 || isLoadingPgn || isWhatIf}
             onClick={() => {
               unlockAudioOnUserTap();
               if (currentPlyRef.current >= replay.totalPlies) {
@@ -654,27 +1453,55 @@ export function AnalyseScreen({
               setIsPlaying((prev) => !prev);
             }}
           >
-            {isPlaying ? <Pause size={20} /> : <Play size={20} />}
+            {isPlaying ? <Pause size={18} /> : <Play size={18} />}
           </button>
 
           <button
             type="button"
             className="btn btn-secondary replay-btn"
             aria-label="Next move"
-            disabled={currentPly >= replay.totalPlies || isLoadingPgn}
-            onClick={() => stepToPly(currentPly + 1)}
+            disabled={(!isWhatIf && currentPly >= replay.totalPlies) || isLoadingPgn}
+            onClick={() => {
+              if (isWhatIf && whatIfBranch) {
+                stepToPly(whatIfBranch.anchorPly + 1);
+              } else {
+                stepToPly(currentPly + 1);
+              }
+            }}
           >
-            <ChevronRight size={20} />
+            <ChevronRight size={18} />
           </button>
 
           <button
             type="button"
             className="btn btn-secondary replay-btn"
             aria-label="Last move"
-            disabled={currentPly >= replay.totalPlies || isLoadingPgn}
+            disabled={(!isWhatIf && currentPly >= replay.totalPlies) || isLoadingPgn}
             onClick={() => stepToPly(replay.totalPlies)}
           >
-            <ChevronsRight size={20} />
+            <ChevronsRight size={18} />
+          </button>
+
+          <button
+            type="button"
+            className={`btn btn-secondary replay-btn${isWhatIf ? ' replay-btn-whatif' : ''}`}
+            aria-label="Undo what-if move"
+            title="Undo what-if move"
+            disabled={!isWhatIf || isLoadingPgn}
+            onClick={handleUndoWhatIf}
+          >
+            <Undo2 size={18} />
+          </button>
+
+          <button
+            type="button"
+            className={`btn btn-secondary replay-btn${isWhatIf ? ' replay-btn-whatif' : ''}`}
+            aria-label="Back to game"
+            title="Back to game"
+            disabled={!isWhatIf || isLoadingPgn}
+            onClick={handleBackToGame}
+          >
+            <CornerDownLeft size={18} />
           </button>
         </div>
       </div>
@@ -725,7 +1552,7 @@ export function AnalyseScreen({
               {pair.whitePly && (
                 <button
                   type="button"
-                  className={`move-chip${currentPly === pair.whitePly.ply ? ' active' : ''}`}
+                  className={`move-chip${!isWhatIf && currentPly === pair.whitePly.ply ? ' active' : ''}`}
                   onClick={() => stepToPly(pair.whitePly!.ply)}
                 >
                   {pair.whitePly.san}
@@ -734,7 +1561,7 @@ export function AnalyseScreen({
               {pair.blackPly && (
                 <button
                   type="button"
-                  className={`move-chip${currentPly === pair.blackPly.ply ? ' active' : ''}`}
+                  className={`move-chip${!isWhatIf && currentPly === pair.blackPly.ply ? ' active' : ''}`}
                   onClick={() => stepToPly(pair.blackPly!.ply)}
                 >
                   {pair.blackPly.san}
@@ -746,4 +1573,12 @@ export function AnalyseScreen({
       )}
     </section>
   );
+}
+
+class ChessSafeCheck {
+  readonly turn: Color;
+  constructor(fen: string) {
+    const parts = fen.split(' ');
+    this.turn = parts[1] === 'b' ? 'b' : 'w';
+  }
 }
